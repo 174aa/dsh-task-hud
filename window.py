@@ -894,113 +894,87 @@ class Hud:
     def _slide_out(self, gone_row, rows):
         """让消失的那一行往左划走、逐渐褪色，它下面的行同时往上顶。
 
-        画面上先不重排（`self.rows` 换成新列表，但行位置靠 `anim_dy` 补），
-        等动画结束再 render 一次收尾。
+        实现上**不重画行**，而是移动已经画好的 item：每帧 delete + 重建整块行，
+        在 DWM 合成的窗口上会看到擦除/重绘的闪；move 只改坐标，画面是连续的。
         """
         rid = gone_row.get("id")
         info = self.items.get(rid) or {}
-        gy = float(info.get("y", 0))
         gh = float(info.get("h", 76))
-
         old_ids = [r.get("id") for r in self.rows]
         try:
             idx = old_ids.index(rid)
         except ValueError:
             idx = 0
-        below = old_ids[idx + 1:]
+        below = [k for k in old_ids[idx + 1:] if k in self.items]
+        c = self.canvas
+        gone_items = list(c.find_withtag("row:%s" % rid))
+        if not gone_items:
+            # 没找到这一行的 item（比如刚重排过），直接跳到终态
+            self.rows = rows
+            self.render()
+            return
 
+        for k in below:
+            c.addtag_withtag("rise", "row:%s" % k)
+        c.addtag_withtag("rise", "foot")
+        c.addtag_withtag("gone", "row:%s" % rid)
+        self.items.pop(rid, None)
         self.rows = rows
-        new_ids = {r.get("id") for r in rows}
-        self.ghost = {"row": gone_row, "y": gy, "dx": 0.0, "fade": 0.0,
-                      "h_total": self.content_h}
-        self.anim_dy = {k: gh for k in below if k in new_ids}
+
+        # 记下幽灵行的原始颜色，褪色时从原色往纸色混，避免逐帧互相污染
+        cols = []
+        for iid in gone_items:
+            for opt in ("fill", "outline"):
+                try:
+                    v = c.itemcget(iid, opt)
+                except Exception:
+                    continue
+                if isinstance(v, str) and len(v) == 7 and v.startswith("#"):
+                    cols.append((iid, opt, v))
 
         steps = ROW_SLIDE_STEPS
+        st = {"dx": 0.0, "dy": 0.0}
+        self.ghost = {"h": gh, "h_total": self.content_h}
 
         def frame(step):
             if self.destroyed:
                 return
-            if step > steps or self.ghost is None:
+            if step > steps:
+                c.delete("gone")
                 self.ghost = None
-                self.anim_dy = {}
                 self.anim_job = None
                 self.render()
                 return
             t = step / float(steps)
-            # 先「顿」一下再走：前 12% 不动，观感更像被推出去而不是瞬移；
-            # 之后走 ease-out（1-(1-x)^3），起步快、收尾缓，60fps 下看着顺
-            if t < 0.12:
-                ease = 0.0
-            else:
-                x = (t - 0.12) / 0.88
-                ease = 1.0 - (1.0 - x) ** 3
+            # 前 12% 顿一下再走，之后 ease-out（1-(1-x)^3）：起步快、收尾缓
+            ease = 0.0 if t < 0.12 else 1.0 - (1.0 - (t - 0.12) / 0.88) ** 3
             # 起点先往左让 24px，别让幽灵行和顶上来的那行文字叠在一起
-            self.ghost["dx"] = -int(24 + (WIDTH + 60) * ease)
-            self.ghost["fade"] = min(1.0, 0.18 + ease * 1.5)
-            for k in list(self.anim_dy):
-                self.anim_dy[k] = gh * (1.0 - ease)
-            self._frame_rows()
+            want_dx = -(24 + (WIDTH + 60) * ease)
+            want_dy = gh * ease
+            dx, dy = want_dx - st["dx"], want_dy - st["dy"]
+            st["dx"], st["dy"] = want_dx, want_dy
+            if dx:
+                c.move("gone", dx, 0)
+            if dy:
+                c.move("rise", 0, -dy)
+                for k in below:
+                    it = self.items.get(k)
+                    if it:
+                        # 条形填充是按 items[k]["cy"] 定位的，这里必须同步，
+                        # 否则每 60ms 的 draw_bars() 会把进度条拽回旧位置 —— 那才是「进度条闪」
+                        it["cy"] = it.get("cy", 0) - dy
+            f = min(1.0, 0.18 + ease * 1.5)
+            if f > 0.02:
+                for iid, opt, v in cols:
+                    try:
+                        c.itemconfigure(iid, **{opt: blend(v, PAPER, f)})
+                    except Exception:
+                        pass
             if step % 3 == 0:
-                debug("anim step", step, "dx", self.ghost["dx"] if self.ghost else None,
-                      "dy", round(gh * (1.0 - ease), 1))
+                debug("anim step", step, "dx", round(st["dx"], 1), "dy", round(st["dy"], 1))
             self.anim_job = self.root.after(ROW_SLIDE_STEP_MS, frame, step + 1)
 
         self.anim_job = self.root.after(ROW_SLIDE_STEP_MS, frame, 1)
-
-    def _frame_rows(self):
-        """动画帧专用：只重画行（含幽灵行），抬头 / 计数 / 页脚 / 横梁都不动。
-
-        整块 render() 每帧要重建 50 来个 item，60fps 下太重；这里只换行那一块。
-        """
-        c = self.canvas
-        c.delete("rowpart")
-        c.delete("ghost")
-        pad = 20
-        y = getattr(self, "rows_top", 0)
-        rows = self.rows
-        mark = set(c.find_all())
-        # 幽灵行先画、压在下面：它在褪色过程中会把「纸色」当透明度用，
-        # 如果盖在往上的那行之上，那一行的文字会每隔一帧被糊白一下，看着就是闪。
-        self._draw_ghost(pad)
-        for i, row in enumerate(rows):
-            dy = self.anim_dy.get(row.get("id"), 0)
-            ny = self.draw_row(row, y + dy, pad, last=(i == len(rows) - 1))
-            y = ny - dy
-        for iid in c.find_all():
-            if iid not in mark:
-                c.addtag_withtag("rowpart", iid)
-                c.addtag_withtag("content", iid)   # 下一帧整块重画时也要清掉
-
-    def _draw_ghost(self, pad):
-        """把正在离场的那一行画在当前画布上（挂到 `ghost` 标签，方便整体移动/褪色）。"""
-        g = self.ghost
-        if not g:
-            return
-        c = self.canvas
-        before = set(c.find_all())
-        kept = set(self.items)
-        self.draw_row(g["row"], g["y"], pad, last=True)
-        fresh = [i for i in c.find_all() if i not in before]
-        for k in list(self.items):
-            if k not in kept:
-                self.items.pop(k, None)
-        for iid in fresh:
-            c.addtag_withtag("ghost", iid)
-        if g["dx"]:
-            c.move("ghost", g["dx"], 0)
-        f = g.get("fade") or 0.0
-        if f > 0.01:
-            for iid in c.find_withtag("ghost"):
-                for opt in ("fill", "outline"):
-                    try:
-                        v = c.itemcget(iid, opt)
-                    except Exception:
-                        continue
-                    if isinstance(v, str) and len(v) == 7 and v.startswith("#"):
-                        try:
-                            c.itemconfigure(iid, **{opt: blend(v, PAPER, min(1.0, f))})
-                        except Exception:
-                            pass
 
     def _toast_ok(self, row):
         """该不该为这一行弹提示：关掉子任务反馈后，只报「整个会话」的完成。"""
@@ -1368,16 +1342,12 @@ class Hud:
         hidden = 0
         self.rows_top = y
         before_rows = set(c.find_all())
-        # 幽灵行先画（压在最下层），理由同 _frame_rows
-        self._draw_ghost(pad)
         for i, row in enumerate(rows):
             if y + 76 > limit and i > 0:
                 hidden = len(rows) - i
                 break
-            # 正在「往上顶」的行先按旧位置画，然后逐帧收敛
-            dy = self.anim_dy.get(row.get("id"), 0)
-            ny = self.draw_row(row, y + dy, pad, last=(i == len(rows) - 1))
-            y = ny - dy
+            ny = self.draw_row(row, y, pad, last=(i == len(rows) - 1))
+            y = ny
 
         for iid in c.find_all():
             if iid not in before_rows:
@@ -1401,8 +1371,10 @@ class Hud:
         if self.ghost:
             y = max(y, self.ghost.get("h_total", 0) - (8 + 24 + RAIL_H + 10))
         y += 8
-        c.create_text(pad, y + 2, anchor="nw", font=self.f_micro, fill=INK3,
-                      text=track("TASK HUD · V0.5.0"))
+        foot = c.create_text(pad, y + 2, anchor="nw", font=self.f_micro, fill=INK3,
+                             text=track("TASK HUD · V0.5.1"))
+        # 脚注跟着「顶上来的行」一起走，动画期间才不会和行错位
+        c.addtag_withtag("foot", foot)
         y += 24
         y += RAIL_H + 10
         self.content_h = y
@@ -1439,6 +1411,7 @@ class Hud:
 
     def draw_row(self, row, y, pad, last):
         c = self.canvas
+        mark_set = set(c.find_all())
         status = row.get("status")
         bar = row.get("bar") or {}
         mode = bar.get("mode")
@@ -1500,6 +1473,11 @@ class Hud:
             "mark": mark, "data": row, "status": status, "meta_text": meta_text, "limit": limit,
             "y": y, "h": bottom + 22 - y,
         }
+        # 记下这一行由哪些 item 组成：划走动画靠整组 move 完成，不重画
+        row_tag = "row:%s" % row.get("id")
+        for iid in c.find_all():
+            if iid not in mark_set:
+                c.addtag_withtag(row_tag, iid)
         return bottom + 22
 
     @staticmethod
@@ -1542,7 +1520,7 @@ class Hud:
                     dur, dcol = "", INK3
                 if dur != it["dur"] or dcol != it["dcol"]:
                     it["dur"], it["dcol"] = dur, dcol
-                    if sec % 4 == 0:
+                    if sec % 4 == 0 and self.anim_job is None:
                         self.render()
                         return
                     self.canvas.itemconfigure(it["num"], text=dur, fill=dcol)
