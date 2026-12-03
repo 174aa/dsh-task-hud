@@ -76,10 +76,10 @@ TOAST_GAP = 6                 # 两条提示条之间的缝
 TOAST_SUB_MS = 2600           # 子任务提示条自己淡出的时间
 TOAST_FADE_STEP_MS = 45
 TOAST_FADE_STEPS = 6
-TOAST_SLIDE_STEP_MS = 16      # 提示条换位的动画步长
-TOAST_SLIDE_STEPS = 9
-ROW_SLIDE_STEP_MS = 16        # 行划走 / 顶上来的动画
-ROW_SLIDE_STEPS = 10
+TOAST_SLIDE_STEP_MS = 15        # 提示条换位的动画步长（15ms ≈ 66fps，够 60 帧）
+TOAST_SLIDE_STEPS = 14          # 14 × 15ms ≈ 210ms
+ROW_SLIDE_STEP_MS = 15          # 行划走 / 顶上来的动画（同样按 60fps 走）
+ROW_SLIDE_STEPS = 14
 TOAST_BG = "#1b1a16"
 TOAST_FG = "#f4f1e7"
 TOAST_DIM = "#9d9a8c"
@@ -292,7 +292,9 @@ class ToastSlot:
             if self.top is None or not self.displayed:
                 return
             t = step / float(steps)
-            self.place(x0 + (x - x0) * t, y0 + (y - y0) * t)
+            # 和行划走同一套缓动：起步快、收尾缓
+            e = 1.0 - (1.0 - t) ** 2.2
+            self.place(x0 + (x - x0) * e, y0 + (y - y0) * e)
             if step < steps:
                 self.hud.root.after(TOAST_SLIDE_STEP_MS, frame, step + 1)
 
@@ -535,9 +537,7 @@ class Hud:
         if self.pos["x"] is None:
             debug("place 跳过：还没位置")
             return
-        self.root.update_idletasks()
         h = max(56, int(self.content_h or 56))
-        self.height = h
         x, y = int(self.pos["x"]), int(self.pos["y"])
         sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
         # 吸在某条边上时，那条边上的坐标由屏幕决定，不由拖出来的位置决定
@@ -549,7 +549,14 @@ class Hud:
             y = 0
         elif self.dock == "bottom":
             y = sh - h
+        # 尺寸和位置都没变就别再调 geometry 了：动画每 16ms 一次，这一步很贵
+        same = (self.height == h and self.pos["x"] == x and self.pos["y"] == y
+                and self.root.winfo_width() == WIDTH and self.root.winfo_height() == h)
         self.pos["x"], self.pos["y"] = x, y
+        if same:
+            return
+        self.root.update_idletasks()
+        self.height = h
         self.canvas.configure(width=WIDTH, height=h)
         self.root.geometry("%dx%d+%d+%d" % (WIDTH, h, x, y))
         self.root.update_idletasks()
@@ -609,6 +616,7 @@ class Hud:
         self.root.geometry("%dx%d+%d+%d" % (w, h, x, y))
         self.root.update_idletasks()
         round_window(self.root, STRIP_RADIUS)
+        self.canvas.delete("paper")     # 纸面尺寸变了，重画
         self._render_strip()
         self._save_pos()
         self.shown = True
@@ -622,6 +630,7 @@ class Hud:
         self.hover_job = None
         self.docked = False
         self.canvas.configure(width=WIDTH, height=60)
+        self.canvas.delete("paper")     # 从 12px 宽把手回到整张卡，纸面要按新尺寸重画
         self.render()          # 卡片内容重排，末尾会按 dock 贴回屏幕边
         debug("dock-expand", self.dock, self.root.geometry())
 
@@ -839,20 +848,46 @@ class Hud:
                 self.render()
                 return
             t = step / float(steps)
-            # 先「顿」一下再走：前 15% 不动，观感更像被推出去而不是瞬移
-            ease = 0.0 if t < 0.15 else (t - 0.15) / 0.85
+            # 先「顿」一下再走：前 12% 不动，观感更像被推出去而不是瞬移；
+            # 之后走 ease-out（1-(1-x)^3），起步快、收尾缓，60fps 下看着顺
+            if t < 0.12:
+                ease = 0.0
+            else:
+                x = (t - 0.12) / 0.88
+                ease = 1.0 - (1.0 - x) ** 3
             # 起点先往左让 24px，别让幽灵行和顶上来的那行文字叠在一起
             self.ghost["dx"] = -int(24 + (WIDTH + 60) * ease)
             self.ghost["fade"] = min(1.0, 0.18 + ease * 1.5)
             for k in list(self.anim_dy):
                 self.anim_dy[k] = gh * (1.0 - ease)
-            self.render()
+            self._frame_rows()
             if step % 3 == 0:
                 debug("anim step", step, "dx", self.ghost["dx"] if self.ghost else None,
                       "dy", round(gh * (1.0 - ease), 1))
             self.anim_job = self.root.after(ROW_SLIDE_STEP_MS, frame, step + 1)
 
         self.anim_job = self.root.after(ROW_SLIDE_STEP_MS, frame, 1)
+
+    def _frame_rows(self):
+        """动画帧专用：只重画行（含幽灵行），抬头 / 计数 / 页脚 / 横梁都不动。
+
+        整块 render() 每帧要重建 50 来个 item，60fps 下太重；这里只换行那一块。
+        """
+        c = self.canvas
+        c.delete("rowpart")
+        c.delete("ghost")
+        pad = 20
+        y = getattr(self, "rows_top", 0)
+        rows = self.rows
+        mark = set(c.find_all())
+        for i, row in enumerate(rows):
+            dy = self.anim_dy.get(row.get("id"), 0)
+            ny = self.draw_row(row, y + dy, pad, last=(i == len(rows) - 1))
+            y = ny - dy
+        self._draw_ghost(pad)
+        for iid in c.find_all():
+            if iid not in mark:
+                c.addtag_withtag("rowpart", iid)
 
     def _draw_ghost(self, pad):
         """把正在离场的那一行画在当前画布上（挂到 `ghost` 标签，方便整体移动/褪色）。"""
@@ -1125,15 +1160,20 @@ class Hud:
         return text, limit
 
     def _paper(self, height=900, steps=72, width=None):
-        """一层很淡的纸面渐变：顶部略亮、底部略暗，避免整块死白。"""
+        """一层很淡的纸面渐变：顶部略亮、底部略暗，避免整块死白。
+
+        只在第一次画；之后 render() 只删 "content" 标签的东西，纸面留着，
+        动画帧里就不用反复重建这 73 个矩形了。
+        """
         c = self.canvas
         w = width or WIDTH
-        c.create_rectangle(0, 0, w, height, fill=PAPER, outline="")
+        c.create_rectangle(0, 0, w, height, fill=PAPER, outline="", tags="paper")
         for i in range(steps):
             t = i / float(steps - 1)
             y0 = int(height * i / steps)
             y1 = int(height * (i + 1) / steps) + 1
-            c.create_rectangle(0, y0, w, y1, fill=blend(PAPER_HI, PAPER_END, t), outline="")
+            c.create_rectangle(0, y0, w, y1, fill=blend(PAPER_HI, PAPER_END, t),
+                               outline="", tags="paper")
 
     def _edges(self, h, width=None):
         """上下各一条横梁，各嵌一截荧光短标（上面在左、下面在右），把卡片上下「收住」。
@@ -1160,6 +1200,7 @@ class Hud:
         self.wait_tick = None
         w, h = (int(c.cget("width")), int(c.cget("height")))
         self._paper(height=h, steps=24, width=w)
+        before = set(c.find_all())
         if self.dock in ("left", "right"):
             c.create_rectangle(w // 2 - 2, 12, w // 2 + 2, 38, fill=LIME, outline="")
             cy = h // 2
@@ -1177,6 +1218,9 @@ class Hud:
             edge_y = h - 0.5 if self.dock == "top" else 0.5
             c.create_line(0, edge_y, w, edge_y, fill=EDGE, width=1)
         self._edges(h, w)
+        for iid in c.find_all():
+            if iid not in before:
+                c.addtag_withtag("content", iid)
 
 
     def render(self):
@@ -1184,10 +1228,13 @@ class Hud:
             self._render_strip()
             return
         c = self.canvas
-        c.delete("all")
+        # 纸面只画一次，之后每帧只换 "content"，动画期间省下 70+ 个矩形的重绘
+        if not c.find_withtag("paper"):
+            self._paper()
+        c.delete("content")
+        before = set(c.find_all())
         self.items = {}
         self.wait_tick = None
-        self._paper()
         rows = [] if self.collapsed else self.rows
         running = sum(1 for r in self.rows if r.get("status") == "running")
         done = len(self.rows) - running
@@ -1241,6 +1288,8 @@ class Hud:
         # 行太多（比如并行跑了一堆子代理）时按屏幕高度截断，别让窗长出屏幕
         limit = self.root.winfo_screenheight() - (self.pos["y"] or 0) - 40
         hidden = 0
+        self.rows_top = y
+        before_rows = set(c.find_all())
         for i, row in enumerate(rows):
             if y + 76 > limit and i > 0:
                 hidden = len(rows) - i
@@ -1252,6 +1301,9 @@ class Hud:
 
         # 被删掉的那一行：从原位往左划走并褪色，走完才真正重排
         self._draw_ghost(pad)
+        for iid in c.find_all():
+            if iid not in before_rows:
+                c.addtag_withtag("rowpart", iid)
 
         if hidden:
             c.create_text(pad, y - 6, anchor="nw", font=self.f_micro, fill=INK3,
@@ -1272,11 +1324,16 @@ class Hud:
             y = max(y, self.ghost.get("h_total", 0) - (8 + 24 + RAIL_H + 10))
         y += 8
         c.create_text(pad, y + 2, anchor="nw", font=self.f_micro, fill=INK3,
-                      text=track("TASK HUD · V0.4.6"))
+                      text=track("TASK HUD · V0.4.7"))
         y += 24
         y += RAIL_H + 10
         self.content_h = y
         self._edges(y)
+
+        # 这一帧新画的都归到 "content"，下一帧整体换掉（纸面留着不动）
+        for iid in c.find_all():
+            if iid not in before:
+                c.addtag_withtag("content", iid)
 
         self._place()
 
@@ -1505,8 +1562,19 @@ def enable_dpi_awareness():
         pass
 
 
+def boost_timer_resolution():
+    """把系统定时器精度提到 1ms，Windows 上 `after(16)` 才会真的 ~16ms（默认 15.6ms 粒度）。"""
+    try:
+        import ctypes
+        ctypes.windll.winmm.timeBeginPeriod(1)
+        return True
+    except Exception:
+        return False
+
+
 def main():
     enable_dpi_awareness()
+    boost_timer_resolution()
     root = tk.Tk()
     root.title("dsh-task-hud")
 
@@ -1524,6 +1592,12 @@ def main():
         import traceback
         log("崩溃:", traceback.format_exc())
         raise
+    finally:
+        try:
+            import ctypes
+            ctypes.windll.winmm.timeEndPeriod(1)
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":
