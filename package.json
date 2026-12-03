@@ -1,6 +1,6 @@
 {
   "name": "dsh-task-hud",
-  "version": "0.5.2",
+  "version": "0.5.3",
   "private": true,
   "description": "Always-on-top paper-card window that shows what DSH is running right now, with completion toasts, click-to-jump and real download progress.",
   "type": "module",

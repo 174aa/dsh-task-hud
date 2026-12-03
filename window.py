@@ -1375,7 +1375,7 @@ class Hud:
             y = max(y, self.ghost.get("h_total", 0) - (8 + 24 + RAIL_H + 10))
         y += 8
         foot = c.create_text(pad, y + 2, anchor="nw", font=self.f_micro, fill=INK3,
-                             text=track("TASK HUD · V0.5.2"))
+                             text=track("TASK HUD · V0.5.3"))
         # 脚注跟着「顶上来的行」一起走，动画期间才不会和行错位
         c.addtag_withtag("foot", foot)
         y += 24
@@ -1387,6 +1387,12 @@ class Hud:
         for iid in c.find_all():
             if iid not in before:
                 c.addtag_withtag("content", iid)
+
+        # 进度条刚创建时只有 2px 的占位段，真正的长度要等 draw_bars() 按数据摆；
+        # 而 draw_bars() 原本只在 60ms 的 tick() 里跑 —— 于是每次整块重绘后，
+        # 屏幕上会先出现一排短短的光标再弹回正常长度，看着就是「进度条闪一下」。
+        # 所以这里立刻同步一次，让重绘的那一帧就已经是正确的长度。
+        self.draw_bars()
 
         # 先摆按钮（会冲刷重绘队列）再调 _place()，保证被冲刷时画面已经完整
         self._patch_buttons()
