@@ -959,11 +959,13 @@ class Hud:
         y = getattr(self, "rows_top", 0)
         rows = self.rows
         mark = set(c.find_all())
+        # 幽灵行先画、压在下面：它在褪色过程中会把「纸色」当透明度用，
+        # 如果盖在往上的那行之上，那一行的文字会每隔一帧被糊白一下，看着就是闪。
+        self._draw_ghost(pad)
         for i, row in enumerate(rows):
             dy = self.anim_dy.get(row.get("id"), 0)
             ny = self.draw_row(row, y + dy, pad, last=(i == len(rows) - 1))
             y = ny - dy
-        self._draw_ghost(pad)
         for iid in c.find_all():
             if iid not in mark:
                 c.addtag_withtag("rowpart", iid)
@@ -1366,6 +1368,8 @@ class Hud:
         hidden = 0
         self.rows_top = y
         before_rows = set(c.find_all())
+        # 幽灵行先画（压在最下层），理由同 _frame_rows
+        self._draw_ghost(pad)
         for i, row in enumerate(rows):
             if y + 76 > limit and i > 0:
                 hidden = len(rows) - i
@@ -1375,8 +1379,6 @@ class Hud:
             ny = self.draw_row(row, y + dy, pad, last=(i == len(rows) - 1))
             y = ny - dy
 
-        # 被删掉的那一行：从原位往左划走并褪色，走完才真正重排
-        self._draw_ghost(pad)
         for iid in c.find_all():
             if iid not in before_rows:
                 c.addtag_withtag("rowpart", iid)
@@ -1400,7 +1402,7 @@ class Hud:
             y = max(y, self.ghost.get("h_total", 0) - (8 + 24 + RAIL_H + 10))
         y += 8
         c.create_text(pad, y + 2, anchor="nw", font=self.f_micro, fill=INK3,
-                      text=track("TASK HUD · V0.4.9"))
+                      text=track("TASK HUD · V0.5.0"))
         y += 24
         y += RAIL_H + 10
         self.content_h = y
