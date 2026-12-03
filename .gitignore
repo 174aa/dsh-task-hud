@@ -8,6 +8,13 @@ __pycache__/
 .probe-*/
 .idle-test/
 .dock-probe/
+.cap*/
+.flash*/
+.anim*/
+.realcap*/
+.demo/
+.ps/
+.counts/
 *.log
 
 # 本地状态（插件运行时写在 ~/.dsh/task-hud，不在仓库里，这里只是保险）
