@@ -5,6 +5,10 @@
 
 ![任务进行中](docs/screenshot.png)
 
+**任务跑完时**：那一行向左划走、下面的行顶上来，角上弹出提示条（灰条是子任务，2.6 秒自己走；红条是会话，点一下跳到该会话）。
+
+![完成动效](docs/demo-real5.gif)
+
 <details>
 <summary>其它状态</summary>
 
