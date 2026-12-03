@@ -1299,7 +1299,9 @@ class Hud:
         state_txt = "LIVE" if running else ("DONE" if self.rows else "IDLE")
         c.create_text(WIDTH - pad - 42, y + 1, anchor="ne", font=self.f_micro_b,
                       fill=INK2 if running else INK3, text=track(state_txt))
-        self._patch_buttons()
+        # 注意：_patch_buttons() 会 place() 子控件，那会把待重绘的队列冲刷出去；
+        # 如果这时候整块内容还没画完（前面刚 delete 过），屏幕上就会看到一闪而空的卡片。
+        # 所以它只能在 render() 的最后调用。
 
         # 主计数行：数字反白压在一个黑块上（片子里「黑底白字」的那种强调）
         y = 2 + RAIL_H + 34
@@ -1333,6 +1335,7 @@ class Hud:
             y += RAIL_H + 10
             self.content_h = y
             self._edges(y)
+            self._patch_buttons()
             self._place()
             return
 
@@ -1372,7 +1375,7 @@ class Hud:
             y = max(y, self.ghost.get("h_total", 0) - (8 + 24 + RAIL_H + 10))
         y += 8
         foot = c.create_text(pad, y + 2, anchor="nw", font=self.f_micro, fill=INK3,
-                             text=track("TASK HUD · V0.5.1"))
+                             text=track("TASK HUD · V0.5.2"))
         # 脚注跟着「顶上来的行」一起走，动画期间才不会和行错位
         c.addtag_withtag("foot", foot)
         y += 24
@@ -1385,6 +1388,8 @@ class Hud:
             if iid not in before:
                 c.addtag_withtag("content", iid)
 
+        # 先摆按钮（会冲刷重绘队列）再调 _place()，保证被冲刷时画面已经完整
+        self._patch_buttons()
         self._place()
 
     def _patch_buttons(self):
