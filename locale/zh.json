@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "任务进度悬浮窗",
+    "description": "用一个置顶小窗显示 DSH 正在跑什么、跑到哪一步，不用切回主窗口也能盯着进度。",
+    "detail": "docs/DETAIL.md"
+  }
+}

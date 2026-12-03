@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Task HUD",
+    "description": "Shows what DSH is running in a small always-on-top window, so you can watch progress without switching back to the app.",
+    "detail": "docs/DETAIL.md"
+  }
+}

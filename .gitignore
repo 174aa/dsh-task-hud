@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+
+# 临时/调试目录
+.shot/
+.probe-*/
+.idle-test/
+.dock-probe/
+*.log
+
+# 本地状态（插件运行时写在 ~/.dsh/task-hud，不在仓库里，这里只是保险）
+state.json
+jump.json
+jump-hit
+prefs.json
+window-pos.json
+
+# Node
+node_modules/
+npm-debug.log*
+
+# 编辑器/系统
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini

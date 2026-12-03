@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <defs>
+    <linearGradient id="paper" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#f8f7f2"/>
+      <stop offset="1" stop-color="#e6e3d7"/>
+    </linearGradient>
+  </defs>
+  <rect x="1.5" y="1.5" width="61" height="61" rx="13" fill="url(#paper)" stroke="#cecab9" stroke-width="1.5"/>
+
+  <rect x="10" y="10" width="17" height="2.8" fill="#c3e84a"/>
+  <rect x="41" y="10" width="13" height="2.8" fill="#c9c6b6"/>
+
+  <rect x="10" y="17" width="15" height="15" fill="#141410"/>
+  <rect x="13.4" y="21.4" width="8.2" height="2.2" fill="#f8f7f2"/>
+  <rect x="13.4" y="26" width="5" height="2.2" fill="#f8f7f2"/>
+
+  <rect x="29" y="19.4" width="25" height="2.4" fill="#141410"/>
+  <rect x="29" y="25" width="16" height="2.4" fill="#b6b3a4"/>
+
+  <rect x="10" y="38" width="44" height="2.6" fill="#dddacd"/>
+  <rect x="10" y="38" width="26" height="2.6" fill="#c3e84a"/>
+
+  <rect x="10" y="46" width="44" height="2.6" fill="#dddacd"/>
+  <rect x="10" y="46" width="44" height="2.6" fill="#2e2e28"/>
+
+  <rect x="10" y="54" width="44" height="2.6" fill="#dddacd"/>
+  <rect x="10" y="54" width="11" height="2.6" fill="#7d7a6c"/>
+</svg>
