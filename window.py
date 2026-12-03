@@ -72,10 +72,15 @@ RAIL_ACCENT = 34      # 横梁里那截荧光短标的宽度
 # 注意：它不自动消失——点一下才收起来，没点就一直挂着。
 TOAST_W = 316
 TOAST_H = 34
+TOAST_GAP = 6                 # 两条提示条之间的缝
+TOAST_SUB_MS = 2600           # 子任务提示条自己淡出的时间
+TOAST_FADE_STEP_MS = 45
+TOAST_FADE_STEPS = 6
 TOAST_BG = "#1b1a16"
 TOAST_FG = "#f4f1e7"
 TOAST_DIM = "#9d9a8c"
-TOAST_BADGE = "#c0392b"   # 数字底：红
+TOAST_BADGE = "#c0392b"       # 会话完成：数字底红
+TOAST_BADGE_SUB = "#5a5650"   # 子任务完成：数字底灰，一眼区分
 PREFS_FILE = os.path.join(DIR, "prefs.json")
 JUMP_FILE = os.path.join(DIR, "jump.json")   # 提示条被点过之后写给客户端插件看
 SUB_BTN_Y = 2 + 12 + 42                      # 「显示子任务」按钮的中心 y（计数行右侧）
@@ -171,6 +176,128 @@ def blend(c1, c2, t):
     return "#%02x%02x%02x" % tuple(int(a[i] + (b[i] - a[i]) * t) for i in range(3))
 
 
+class ToastSlot:
+    """一条完成提示。会话和子任务各占一条，互不覆盖：
+
+    - 会话那条（rank 0，红色数字）常驻，点一下才收；
+    - 子任务那条（rank 1，灰色数字）排在它下方，`autohide_ms` 到点自己淡出。
+    """
+
+    def __init__(self, hud, rank, autohide_ms=0):
+        self.hud = hud
+        self.rank = rank
+        self.autohide_ms = autohide_ms
+        self.top = None
+        self.canvas = None
+        self.count = 0
+        self.row = None
+        self.job = None       # 自动淡出的 pending 句柄
+        self.displayed = False
+
+    # ---- 建窗 -------------------------------------------------------------
+    def ensure(self):
+        if self.top is not None:
+            try:
+                if self.top.winfo_exists():
+                    return
+            except Exception:
+                pass
+        t = tk.Toplevel(self.hud.root)
+        t.withdraw()
+        t.overrideredirect(True)
+        try:
+            t.attributes("-topmost", True)
+        except Exception:
+            pass
+        t.configure(bg=TOAST_BG)
+        c = tk.Canvas(t, width=TOAST_W, height=TOAST_H, bg=TOAST_BG,
+                      highlightthickness=0, bd=0)
+        c.pack()
+        c.configure(cursor="hand2")
+        c.bind("<Button-1>", lambda e: self.hud._toast_click(self))
+        self.top = t
+        self.canvas = c
+
+    # ---- 画 --------------------------------------------------------------
+    def draw(self, title, sub):
+        c = self.canvas
+        if c is None:
+            return
+        c.delete("all")
+        badge = TOAST_BADGE if self.rank == 0 else TOAST_BADGE_SUB
+        c.create_rectangle(0, 0, TOAST_H, TOAST_H, fill=badge, outline="")
+        c.create_text(TOAST_H / 2.0, TOAST_H / 2.0 + 1, text=str(self.count),
+                      fill="#ffffff", font=self.hud.f_toast_num)
+        room = TOAST_W - TOAST_H - (self.hud.f_toast_sub.measure(sub) + 26 if sub else 22)
+        c.create_text(TOAST_H + 10, TOAST_H / 2.0,
+                      text=self.hud.ellipsize(title, self.hud.f_toast, max(60, room)),
+                      anchor="w", fill=TOAST_FG, font=self.hud.f_toast)
+        if sub:
+            c.create_text(TOAST_W - 12, TOAST_H / 2.0, text=sub, anchor="e",
+                          fill=TOAST_DIM, font=self.hud.f_toast_sub)
+
+    # ---- 显示 / 收起 ------------------------------------------------------
+    def notify(self, row, sub_text, title):
+        self.count += 1
+        self.row = row
+        self.ensure()
+        self.draw(title, sub_text)
+        self.show()
+        if self.autohide_ms:
+            self._cancel()
+            self.job = self.hud.root.after(self.autohide_ms, self.fade_out, 0)
+
+    def show(self):
+        t = self.top
+        if t is None:
+            return
+        x, y = self.hud._toast_xy(self.rank)
+        try:
+            t.deiconify()
+            # 顺序同主窗：先置顶再摆位置，否则 Windows 会把无边框窗丢回 (0,0)
+            t.attributes("-topmost", True)
+            t.geometry("%dx%d+%d+%d" % (TOAST_W, TOAST_H, x, y))
+            t.attributes("-alpha", 0.97)
+            t.lift()
+            self.displayed = True
+        except Exception:
+            log("toast 显示失败", traceback.format_exc())
+
+    def hide(self):
+        self._cancel()
+        self.count = 0
+        self.displayed = False
+        if self.top is not None:
+            try:
+                self.top.withdraw()
+            except Exception:
+                pass
+
+    def _cancel(self):
+        if self.job is not None:
+            try:
+                self.hud.root.after_cancel(self.job)
+            except Exception:
+                pass
+            self.job = None
+
+    def fade_out(self, step):
+        """淡出：alpha 逐步降到 0 再 withdraw（子任务那条专用）。"""
+        self.job = None
+        t = self.top
+        if t is None or not self.displayed:
+            return
+        if step >= TOAST_FADE_STEPS:
+            self.hide()
+            return
+        try:
+            t.attributes("-alpha", max(0.05, 0.97 * (1 - (step + 1) / float(TOAST_FADE_STEPS))))
+        except Exception:
+            self.hide()
+            return
+        self.job = self.hud.root.after(TOAST_FADE_STEP_MS, self.fade_out, step + 1)
+
+
 class Hud:
     def __init__(self, root):
         self.root = root
@@ -200,11 +327,9 @@ class Hud:
         self.prefs = prefs if isinstance(prefs, dict) else {}
         self.show_sub = bool(self.prefs.get("showSub", True))
         self.prev_status = {}
-        self.toast = None
-        self.toast_c = None
-        self.toast_count = 0
-        self.toast_row = None
-        self.toast_timer = None
+        # 完成提示：会话一条（常驻到点掉）、子任务一条（自己淡出），互不覆盖。
+        self.toasts = [ToastSlot(self, rank=0, autohide_ms=0),
+                       ToastSlot(self, rank=1, autohide_ms=TOAST_SUB_MS)]
 
         self._setup_window()
         self._setup_fonts()
@@ -670,30 +795,11 @@ class Hud:
         self.sig = None
         self.apply()
 
-    def _ensure_toast(self):
-        if self.toast is not None:
-            try:
-                if self.toast.winfo_exists():
-                    return
-            except Exception:
-                pass
-        t = tk.Toplevel(self.root)
-        t.withdraw()
-        t.overrideredirect(True)
-        try:
-            t.attributes("-topmost", True)
-        except Exception:
-            pass
-        t.configure(bg=TOAST_BG)
-        c = tk.Canvas(t, width=TOAST_W, height=TOAST_H, bg=TOAST_BG,
-                      highlightthickness=0, bd=0)
-        c.pack()
-        c.configure(cursor="hand2")
-        c.bind("<Button-1>", self._toast_click)
-        self.toast = t
-        self.toast_c = c
+    def _toast_xy(self, rank=0):
+        """提示条落点：默认贴在卡片上方；顶部放不下就翻到下方。
 
-    def _toast_xy(self):
+        第 2 条（子任务）沿同一方向再排一份，两条不会叠在一起。
+        """
         sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
         try:
             x, y = self.root.winfo_rootx(), self.root.winfo_rooty()
@@ -703,64 +809,33 @@ class Hud:
         tx = x
         if self.dock == "right":
             tx = x + w - TOAST_W
-        ty = y - TOAST_H - 8
+        step = (TOAST_H + TOAST_GAP) * rank
+        ty = y - TOAST_H - 8 - step
         if ty < 8:
-            ty = y + h + 8
+            ty = y + h + 8 + step
         tx = max(8, min(tx, sw - TOAST_W - 8))
         ty = max(8, min(ty, sh - TOAST_H - 8))
         return tx, ty
 
-    def _draw_toast(self, title, count, sub):
-        c = self.toast_c
-        if c is None:
-            return
-        c.delete("all")
-        c.create_rectangle(0, 0, TOAST_H, TOAST_H, fill=TOAST_BADGE, outline="")
-        c.create_text(TOAST_H / 2.0, TOAST_H / 2.0 + 1, text=str(count),
-                      fill="#ffffff", font=self.f_toast_num)
-        room = TOAST_W - TOAST_H - (self.f_toast_sub.measure(sub) + 26 if sub else 22)
-        c.create_text(TOAST_H + 10, TOAST_H / 2.0,
-                      text=self.ellipsize(title, self.f_toast, max(60, room)),
-                      anchor="w", fill=TOAST_FG, font=self.f_toast)
-        if sub:
-            c.create_text(TOAST_W - 12, TOAST_H / 2.0, text=sub, anchor="e",
-                          fill=TOAST_DIM, font=self.f_toast_sub)
-
     def _notify(self, row):
-        # 连着完成好几个就合并成一条，数字往上加
-        self.toast_count += 1
-        self.toast_row = row
-        self._ensure_toast()
+        """完成一条就弹提示：会话走第一条（常驻到点掉），子任务/后台命令走第二条（自己淡出）。"""
         started = row.get("startedAt")
         finished = row.get("finishedAt")
-        sub = fmt_dur(finished - started) if started and finished and finished >= started else ""
+        dur = fmt_dur(finished - started) if started and finished and finished >= started else ""
         if row.get("status") == "error":
-            sub = sub or "出错"
-        self._draw_toast(row.get("title") or "任务", self.toast_count, sub)
-        self._show_toast()
+            dur = dur or "出错"
+        slot = self.toasts[1] if self._is_sub(row) else self.toasts[0]
+        if slot.rank == 1:
+            dur = (dur + " · ") if dur else ""
+            dur += "子任务"
+        slot.notify(row, dur, row.get("title") or "任务")
 
-    def _show_toast(self):
-        t = self.toast
-        if t is None:
-            return
-        self._cancel_hover(self.toast_timer)
-        self.toast_timer = None
-        x, y = self._toast_xy()
-        try:
-            t.deiconify()
-            # 顺序同主窗：先置顶再摆位置，否则 Windows 会把无边框窗丢回 (0,0)
-            t.attributes("-topmost", True)
-            t.geometry("%dx%d+%d+%d" % (TOAST_W, TOAST_H, x, y))
-            t.attributes("-alpha", 0.97)
-            t.lift()
-        except Exception:
-            log("toast 显示失败", traceback.format_exc())
-            return
-        self.toast_timer = None
+    def _is_sub(self, row):
+        return bool(row.get("sub")) or row.get("kind") in ("sub", "job")
 
-    def _toast_click(self, event=None):
+    def _toast_click(self, slot):
         """点提示条：把目标会话记进 jump.json（客户端插件会读它并切过去），再把应用拉到前台。"""
-        row = self.toast_row or {}
+        row = slot.row or {}
         sid = str(row.get("id") or "")
         if sid.startswith("s:"):
             sid = sid[2:]
@@ -772,17 +847,12 @@ class Hud:
         except Exception:
             log("写 jump.json 失败", traceback.format_exc())
         self._focus_app()
-        self._hide_toast()
+        slot.hide()
 
-    def _hide_toast(self):
-        self._cancel_hover(self.toast_timer)
-        self.toast_timer = None
-        self.toast_count = 0
-        if self.toast is not None:
-            try:
-                self.toast.withdraw()
-            except Exception:
-                pass
+    def _hide_toast(self, slot=None):
+        """不给 slot 就全收（退出/重置时用）。"""
+        for item in (self.toasts if slot is None else [slot]):
+            item.hide()
 
     def _focus_app(self):
         """把 DSH 主窗口拉到前台（不改变它的内部导航）。"""
@@ -820,10 +890,6 @@ class Hud:
                 debug("focus", "hwnd=%s ok=%s" % (hwnd, ok))
         except Exception:
             log("聚焦主窗失败", traceback.format_exc())
-
-    def _fade_toast(self, step):
-        """老的自动淡出：现在提示条不点了就一直挂着，这里只留着给 _hide_toast 的兼容路径。"""
-        self._hide_toast()
 
     def show(self):
         self.shown = True
@@ -1048,7 +1114,7 @@ class Hud:
         # 底部：微标签脚注（横梁里已经有荧光色标，这里不再重复）
         y += 8
         c.create_text(pad, y + 2, anchor="nw", font=self.f_micro, fill=INK3,
-                      text=track("TASK HUD · V0.4.4"))
+                      text=track("TASK HUD · V0.4.5"))
         y += 24
         y += RAIL_H + 10
         self.content_h = y
