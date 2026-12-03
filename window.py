@@ -76,6 +76,10 @@ TOAST_GAP = 6                 # 两条提示条之间的缝
 TOAST_SUB_MS = 2600           # 子任务提示条自己淡出的时间
 TOAST_FADE_STEP_MS = 45
 TOAST_FADE_STEPS = 6
+TOAST_SLIDE_STEP_MS = 16      # 提示条换位的动画步长
+TOAST_SLIDE_STEPS = 9
+ROW_SLIDE_STEP_MS = 16        # 行划走 / 顶上来的动画
+ROW_SLIDE_STEPS = 10
 TOAST_BG = "#1b1a16"
 TOAST_FG = "#f4f1e7"
 TOAST_DIM = "#9d9a8c"
@@ -193,6 +197,7 @@ class ToastSlot:
         self.row = None
         self.job = None       # 自动淡出的 pending 句柄
         self.displayed = False
+        self.pos_x = self.pos_y = None
 
     # ---- 建窗 -------------------------------------------------------------
     def ensure(self):
@@ -251,27 +256,62 @@ class ToastSlot:
         t = self.top
         if t is None:
             return
-        x, y = self.hud._toast_xy(self.rank)
         try:
             t.deiconify()
             # 顺序同主窗：先置顶再摆位置，否则 Windows 会把无边框窗丢回 (0,0)
             t.attributes("-topmost", True)
-            t.geometry("%dx%d+%d+%d" % (TOAST_W, TOAST_H, x, y))
             t.attributes("-alpha", 0.97)
             t.lift()
             self.displayed = True
         except Exception:
             log("toast 显示失败", traceback.format_exc())
+            return
+        self.hud._layout_toasts()
+
+    def place(self, x, y):
+        if self.top is None:
+            return
+        self.pos_x, self.pos_y = int(x), int(y)
+        try:
+            self.top.geometry("%dx%d+%d+%d" % (TOAST_W, TOAST_H, int(x), int(y)))
+        except Exception:
+            pass
+
+    def slide_to(self, x, y, animate=True):
+        """挪到新位置；位置变了就滑过去（子任务那条被会话条顶起来时用）。"""
+        if self.top is None:
+            return
+        cur = getattr(self, "pos_y", None)
+        if not animate or cur is None or abs(cur - y) < 1:
+            self.place(x, y)
+            return
+        x0, y0 = getattr(self, "pos_x", x), cur
+        steps = TOAST_SLIDE_STEPS
+
+        def frame(step):
+            if self.top is None or not self.displayed:
+                return
+            t = step / float(steps)
+            self.place(x0 + (x - x0) * t, y0 + (y - y0) * t)
+            if step < steps:
+                self.hud.root.after(TOAST_SLIDE_STEP_MS, frame, step + 1)
+
+        frame(1)
 
     def hide(self):
         self._cancel()
         self.count = 0
         self.displayed = False
+        self.pos_x = self.pos_y = None
         if self.top is not None:
             try:
                 self.top.withdraw()
             except Exception:
                 pass
+        try:
+            self.hud._layout_toasts()
+        except Exception:
+            pass
 
     def _cancel(self):
         if self.job is not None:
@@ -330,6 +370,10 @@ class Hud:
         # 完成提示：会话一条（常驻到点掉）、子任务一条（自己淡出），互不覆盖。
         self.toasts = [ToastSlot(self, rank=0, autohide_ms=0),
                        ToastSlot(self, rank=1, autohide_ms=TOAST_SUB_MS)]
+        # 行的「划走」动画：被删掉的行走时画成幽灵，下面的行往上顶
+        self.ghost = None        # {"row","y","dx","fade"}
+        self.anim_dy = {}        # rowId -> 额外下移像素（正在往上顶）
+        self.anim_job = None
 
         self._setup_window()
         self._setup_fonts()
@@ -734,18 +778,112 @@ class Hud:
 
         self._watch_done(rows)
 
+        # 动画进行中先不重排，等这一拍走完再对齐快照
+        if self.anim_job is not None:
+            return
+
         sig = tuple((r.get("id"), r.get("status"), r.get("title"), r.get("kind")) for r in rows)
         structural = sig != self.sig
         if structural:
+            gone = [r for r in self.rows
+                    if r.get("id") not in {x.get("id") for x in rows}]
             self.sig = sig
-            self.rows = rows
-            self.render()
+            if gone and self.shown and not self.collapsed:
+                # 有行要消失：先让它往左划走，下面的行往上顶，最后再重排
+                self._slide_out(gone[0], rows)
+            else:
+                self.rows = rows
+                self.render()
 
         self.update_live()
 
         # 常态显示：没有任务也挂在屏幕上，只把内容换成「0 个任务在跑」。
         if not self.shown:
             self.show()
+
+    # ── 行的离场动画 ────────────────────────────────────────────────────────
+
+    def _slide_out(self, gone_row, rows):
+        """让消失的那一行往左划走、逐渐褪色，它下面的行同时往上顶。
+
+        画面上先不重排（`self.rows` 换成新列表，但行位置靠 `anim_dy` 补），
+        等动画结束再 render 一次收尾。
+        """
+        rid = gone_row.get("id")
+        info = self.items.get(rid) or {}
+        gy = float(info.get("y", 0))
+        gh = float(info.get("h", 76))
+
+        old_ids = [r.get("id") for r in self.rows]
+        try:
+            idx = old_ids.index(rid)
+        except ValueError:
+            idx = 0
+        below = old_ids[idx + 1:]
+
+        self.rows = rows
+        new_ids = {r.get("id") for r in rows}
+        self.ghost = {"row": gone_row, "y": gy, "dx": 0.0, "fade": 0.0,
+                      "h_total": self.content_h}
+        self.anim_dy = {k: gh for k in below if k in new_ids}
+
+        steps = ROW_SLIDE_STEPS
+
+        def frame(step):
+            if self.destroyed:
+                return
+            if step > steps or self.ghost is None:
+                self.ghost = None
+                self.anim_dy = {}
+                self.anim_job = None
+                self.render()
+                return
+            t = step / float(steps)
+            # 先「顿」一下再走：前 15% 不动，观感更像被推出去而不是瞬移
+            ease = 0.0 if t < 0.15 else (t - 0.15) / 0.85
+            # 起点先往左让 24px，别让幽灵行和顶上来的那行文字叠在一起
+            self.ghost["dx"] = -int(24 + (WIDTH + 60) * ease)
+            self.ghost["fade"] = min(1.0, 0.18 + ease * 1.5)
+            for k in list(self.anim_dy):
+                self.anim_dy[k] = gh * (1.0 - ease)
+            self.render()
+            if step % 3 == 0:
+                debug("anim step", step, "dx", self.ghost["dx"] if self.ghost else None,
+                      "dy", round(gh * (1.0 - ease), 1))
+            self.anim_job = self.root.after(ROW_SLIDE_STEP_MS, frame, step + 1)
+
+        self.anim_job = self.root.after(ROW_SLIDE_STEP_MS, frame, 1)
+
+    def _draw_ghost(self, pad):
+        """把正在离场的那一行画在当前画布上（挂到 `ghost` 标签，方便整体移动/褪色）。"""
+        g = self.ghost
+        if not g:
+            return
+        c = self.canvas
+        before = set(c.find_all())
+        kept = set(self.items)
+        self.draw_row(g["row"], g["y"], pad, last=True)
+        fresh = [i for i in c.find_all() if i not in before]
+        for k in list(self.items):
+            if k not in kept:
+                self.items.pop(k, None)
+        for iid in fresh:
+            c.addtag_withtag("ghost", iid)
+        if g["dx"]:
+            c.move("ghost", g["dx"], 0)
+        f = g.get("fade") or 0.0
+        if f > 0.01:
+            for iid in c.find_withtag("ghost"):
+                for opt in ("fill", "outline"):
+                    try:
+                        v = c.itemcget(iid, opt)
+                    except Exception:
+                        continue
+                    if isinstance(v, str) and len(v) == 7 and v.startswith("#"):
+                        try:
+                            c.itemconfigure(iid, **{opt: blend(v, PAPER, min(1.0, f))})
+                        except Exception:
+                            pass
 
     def _toast_ok(self, row):
         """该不该为这一行弹提示：关掉子任务反馈后，只报「整个会话」的完成。"""
@@ -796,10 +934,7 @@ class Hud:
         self.apply()
 
     def _toast_xy(self, rank=0):
-        """提示条落点：默认贴在卡片上方；顶部放不下就翻到下方。
-
-        第 2 条（子任务）沿同一方向再排一份，两条不会叠在一起。
-        """
+        """提示条栈的**底行**落点（最贴近卡片的那一条）；再往上叠由 _layout_toasts 决定。"""
         sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
         try:
             x, y = self.root.winfo_rootx(), self.root.winfo_rooty()
@@ -816,6 +951,20 @@ class Hud:
         tx = max(8, min(tx, sw - TOAST_W - 8))
         ty = max(8, min(ty, sh - TOAST_H - 8))
         return tx, ty
+
+    def _layout_toasts(self, animate=True):
+        """排提示条：新的一条永远在最下面那行，旧的被顶上去。
+
+        子任务先来时独自占底行；会话完成时插到最下面，把子任务那条顶到上一行。
+        """
+        session, sub = self.toasts
+        bx, by = self._toast_xy(0)
+        if session.displayed:
+            session.slide_to(bx, by, animate)
+            if sub.displayed:
+                sub.slide_to(bx, by - (TOAST_H + TOAST_GAP), animate)
+        elif sub.displayed:
+            sub.slide_to(bx, by, animate)
 
     def _notify(self, row):
         """完成一条就弹提示：会话走第一条（常驻到点掉），子任务/后台命令走第二条（自己淡出）。"""
@@ -1096,7 +1245,13 @@ class Hud:
             if y + 76 > limit and i > 0:
                 hidden = len(rows) - i
                 break
-            y = self.draw_row(row, y, pad, last=(i == len(rows) - 1))
+            # 正在「往上顶」的行先按旧位置画，然后逐帧收敛
+            dy = self.anim_dy.get(row.get("id"), 0)
+            ny = self.draw_row(row, y + dy, pad, last=(i == len(rows) - 1))
+            y = ny - dy
+
+        # 被删掉的那一行：从原位往左划走并褪色，走完才真正重排
+        self._draw_ghost(pad)
 
         if hidden:
             c.create_text(pad, y - 6, anchor="nw", font=self.f_micro, fill=INK3,
@@ -1112,9 +1267,12 @@ class Hud:
             y += 30
 
         # 底部：微标签脚注（横梁里已经有荧光色标，这里不再重复）
+        # 划走动画期间脚注留在原位（否则会被顶上来的那一行压住），高度也不急着缩
+        if self.ghost:
+            y = max(y, self.ghost.get("h_total", 0) - (8 + 24 + RAIL_H + 10))
         y += 8
         c.create_text(pad, y + 2, anchor="nw", font=self.f_micro, fill=INK3,
-                      text=track("TASK HUD · V0.4.5"))
+                      text=track("TASK HUD · V0.4.6"))
         y += 24
         y += RAIL_H + 10
         self.content_h = y
@@ -1205,6 +1363,7 @@ class Hud:
             "sq": sq, "title": title, "num": num, "dur": dur, "dcol": dcol,
             "meta": meta, "fill": fill, "by": by, "cy": cy, "x0": bx0, "bw": bx1 - bx0,
             "mark": mark, "data": row, "status": status, "meta_text": meta_text, "limit": limit,
+            "y": y, "h": bottom + 22 - y,
         }
         return bottom + 22
 
