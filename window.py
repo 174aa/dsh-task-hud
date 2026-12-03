@@ -967,6 +967,7 @@ class Hud:
         for iid in c.find_all():
             if iid not in mark:
                 c.addtag_withtag("rowpart", iid)
+                c.addtag_withtag("content", iid)   # 下一帧整块重画时也要清掉
 
     def _draw_ghost(self, pad):
         """把正在离场的那一行画在当前画布上（挂到 `ghost` 标签，方便整体移动/褪色）。"""
@@ -1303,6 +1304,10 @@ class Hud:
         if not c.find_withtag("paper"):
             self._paper()
         c.delete("content")
+        # 动画帧画的行只挂了 rowpart（为了只重画行那一块），整块重画时得一起清掉，
+        # 否则上一帧的行会留在画布上，和新画的重叠成「文字叠影」。
+        c.delete("rowpart")
+        c.delete("ghost")
         before = set(c.find_all())
         self.items = {}
         self.wait_tick = None
@@ -1395,7 +1400,7 @@ class Hud:
             y = max(y, self.ghost.get("h_total", 0) - (8 + 24 + RAIL_H + 10))
         y += 8
         c.create_text(pad, y + 2, anchor="nw", font=self.f_micro, fill=INK3,
-                      text=track("TASK HUD · V0.4.8"))
+                      text=track("TASK HUD · V0.4.9"))
         y += 24
         y += RAIL_H + 10
         self.content_h = y
