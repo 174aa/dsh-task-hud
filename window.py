@@ -1048,7 +1048,7 @@ class Hud:
         # 底部：微标签脚注（横梁里已经有荧光色标，这里不再重复）
         y += 8
         c.create_text(pad, y + 2, anchor="nw", font=self.f_micro, fill=INK3,
-                      text=track("TASK HUD · V0.4.3"))
+                      text=track("TASK HUD · V0.4.4"))
         y += 24
         y += RAIL_H + 10
         self.content_h = y

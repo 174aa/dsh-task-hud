@@ -160,21 +160,48 @@ export function apply(ctx, config = {}) {
     return (n / 1024 ** 3).toFixed(2) + ' GB';
   }
 
-  /** 从一段输出尾部猜进度：优先 `a/b` 的字节比例，其次最后一个百分比。 */
+  /**
+   * 从一段输出尾部猜进度。按「可信度」依次尝试，**都取最后一次出现**（尾巴里
+   * 累积的是整段历史，只看第一条会一直停在开始时的百分比）：
+   *   1. `a/b` 的字节比例（huggingface、pip 这类）——能同时拿到百分比和大小；
+   *   2. curl 的进度表（` 10 60.00M  10  6.20M ...`，百分比是第二列且不带 % 号）；
+   *   3. 任何形如 `42%` 的百分比（wget、pip、hf、自己写的脚本都覆盖）。
+   */
   function tailProgress(text) {
-    const tail = String(text || '').slice(-6000);
+    // 进度条常常只用 \r 回车不换行（curl/wget 都是），先统一成换行再按行找。
+    const tail = String(text || '').replace(/\r/g, '\n').slice(-6000);
     if (!tail) return null;
     let pct = null;
     let size = '';
-    const ratio = /(\d+(?:[.,]\d+)?)\s*([KMGT]i?B)\s*\/\s*(\d+(?:[.,]\d+)?)\s*([KMGT]i?B)/i.exec(tail);
-    if (ratio) {
-      const got = bytesOf(ratio[1], ratio[2]);
-      const all = bytesOf(ratio[3], ratio[4]);
+
+    const ratios = [...tail.matchAll(/(\d+(?:[.,]\d+)?)\s*([KMGT]i?B)\s*\/\s*(\d+(?:[.,]\d+)?)\s*([KMGT]i?B)/gi)];
+    if (ratios.length) {
+      const m = ratios[ratios.length - 1];
+      const got = bytesOf(m[1], m[2]);
+      const all = bytesOf(m[3], m[4]);
       if (Number.isFinite(got) && Number.isFinite(all) && all > 0) {
         pct = Math.min(100, (got / all) * 100);
         size = fmtSize(got) + ' / ' + fmtSize(all);
       }
     }
+
+    if (pct == null) {
+      // curl：`  6 60.00M   6  4.13M   0  ...`，第一列和第二列是同一个百分比
+      const meters = [...tail.matchAll(/^\s*(\d{1,3})\s+(\d+(?:\.\d+)?)\s*([KMG])\s+\1\s+(\d+(?:\.\d+)?)\s*([KMG])\s/gm)];
+      if (meters.length) {
+        const m = meters[meters.length - 1];
+        const p = Number(m[1]);
+        const all = bytesOf(m[2], m[3] + 'b');
+        const got = bytesOf(m[4], m[5] + 'b');
+        if (Number.isFinite(p) && p <= 100) {
+          pct = p;
+          if (Number.isFinite(got) && Number.isFinite(all) && all > 0) {
+            size = fmtSize(got) + ' / ' + fmtSize(all);
+          }
+        }
+      }
+    }
+
     if (pct == null) {
       const hits = [...tail.matchAll(/(\d{1,3}(?:[.,]\d+)?)\s*%/g)];
       if (hits.length) pct = Number(hits[hits.length - 1][1].replace(',', '.'));
