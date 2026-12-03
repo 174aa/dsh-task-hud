@@ -31,7 +31,7 @@ Windows 上官方 python.org 安装包默认带 tkinter；Microsoft Store 版通
 
 ```bash
 # 1. 把仓库放到本地任意位置，例如
-git clone <this-repo> dsh-task-hud
+git clone https://github.com/174aa/dsh-task-hud.git
 
 # 2. 在 DSH 里安装这个目录（设置 → 插件 → 安装本地包，或让 agent 调 plugin_manager install_bundle）
 ```

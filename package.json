@@ -6,6 +6,14 @@
   "type": "module",
   "main": "./index.js",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/174aa/dsh-task-hud.git"
+  },
+  "homepage": "https://github.com/174aa/dsh-task-hud#readme",
+  "bugs": {
+    "url": "https://github.com/174aa/dsh-task-hud/issues"
+  },
   "keywords": [
     "dsh",
     "deepseek-harness",
