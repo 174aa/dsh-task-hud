@@ -1226,9 +1226,14 @@ class Hud:
     def _edges(self, h, width=None):
         """上下各一条横梁，各嵌一截荧光短标（上面在左、下面在右），把卡片上下「收住」。
         梁本身用比纸面更白的一层，靠内侧一条发丝线跟纸面分开；
-        Windows 那圈圆角描边会盖住最外 2px，所以都往里让开 2px。"""
+        Windows 那圈圆角描边会盖住最外 2px，所以都往里让开 2px。
+
+        这些图形必须挂 `content` 标签：收起态的分支里没有统一的打标签收尾，
+        漏掉的话每渲染一次就多留一对横梁，展开后就会在卡片中间看到多余的下边界。
+        """
         w = width or WIDTH
         c = self.canvas
+        mark = set(c.find_all())
         top = 2
         c.create_rectangle(2, top, w - 2, top + RAIL_H, fill=RAIL, outline="")
         c.create_line(2, top + RAIL_H, w - 2, top + RAIL_H, fill=RULE, width=1)
@@ -1239,6 +1244,9 @@ class Hud:
             c.create_line(2, bottom, w - 2, bottom, fill=RULE, width=1)
             c.create_rectangle(w - 10 - RAIL_ACCENT, bottom + 3,
                                w - 10, bottom + RAIL_H - 3, fill=LIME, outline="")
+        for iid in c.find_all():
+            if iid not in mark:
+                c.addtag_withtag("content", iid)
 
     def _render_strip(self):
         """贴边收起后的窄把手：一小截荧光色标 + 三点，鼠标碰一下就展开。"""
@@ -1375,7 +1383,7 @@ class Hud:
             y = max(y, self.ghost.get("h_total", 0) - (8 + 24 + RAIL_H + 10))
         y += 8
         foot = c.create_text(pad, y + 2, anchor="nw", font=self.f_micro, fill=INK3,
-                             text=track("TASK HUD · V0.5.3"))
+                             text=track("TASK HUD · V0.5.4"))
         # 脚注跟着「顶上来的行」一起走，动画期间才不会和行错位
         c.addtag_withtag("foot", foot)
         y += 24
