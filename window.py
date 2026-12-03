@@ -180,24 +180,30 @@ def blend(c1, c2, t):
     return "#%02x%02x%02x" % tuple(int(a[i] + (b[i] - a[i]) * t) for i in range(3))
 
 
-class ToastSlot:
-    """一条完成提示。会话和子任务各占一条，互不覆盖：
+class ToastStack:
+    """两条完成提示共用一块「抠像底」的画布窗。
 
-    - 会话那条（rank 0，红色数字）常驻，点一下才收；
-    - 子任务那条（rank 1，灰色数字）排在它下方，`autohide_ms` 到点自己淡出。
+    以前每条提示条是一个独立 Toplevel，换位时靠挪窗口 —— Windows 上每改一次
+    geometry 都会整窗重绘，滚动时肉眼可见地闪。现在改成：一块 74px 高的窗，
+    底色涂成 MAGIC 色并设 -transparentcolor，空着的那层直接透出桌面；提示条
+    在画布内部上下移动，窗口只摆一次，动画期间不动窗口，就不闪了。
+
+    - 键 0：会话完成（红色数字），常驻到点掉；
+    - 键 1：子任务 / 后台命令完成（灰色数字），`TOAST_SUB_MS` 到点自己走。
     """
 
-    def __init__(self, hud, rank, autohide_ms=0):
+    MAGIC = "#010203"
+    SLOT_H = TOAST_H + TOAST_GAP          # 一层占的行高（含层间缝）
+
+    def __init__(self, hud):
         self.hud = hud
-        self.rank = rank
-        self.autohide_ms = autohide_ms
         self.top = None
         self.canvas = None
-        self.count = 0
-        self.row = None
-        self.job = None       # 自动淡出的 pending 句柄
-        self.displayed = False
-        self.pos_x = self.pos_y = None
+        self.alpha = 0.97
+        self.meta = {
+            0: {"row": None, "title": "", "sub": "", "count": 0, "y": None, "job": None},
+            1: {"row": None, "title": "", "sub": "", "count": 0, "y": None, "job": None},
+        }
 
     # ---- 建窗 -------------------------------------------------------------
     def ensure(self):
@@ -212,132 +218,206 @@ class ToastSlot:
         t.overrideredirect(True)
         try:
             t.attributes("-topmost", True)
+            t.attributes("-transparentcolor", self.MAGIC)
         except Exception:
-            pass
-        t.configure(bg=TOAST_BG)
-        c = tk.Canvas(t, width=TOAST_W, height=TOAST_H, bg=TOAST_BG,
+            log("提示条透明底不可用", traceback.format_exc())
+        t.configure(bg=self.MAGIC)
+        c = tk.Canvas(t, width=TOAST_W, height=self.height(), bg=self.MAGIC,
                       highlightthickness=0, bd=0)
         c.pack()
         c.configure(cursor="hand2")
-        c.bind("<Button-1>", lambda e: self.hud._toast_click(self))
+        # 标签绑定是「按 tag」生效的，之后重画的 item 自动继承，不用重绑。
+        # 注意回调里不能直接重画（会删掉正在派发事件的 item，Tk 会 panic），延后一拍。
+        for key in (0, 1):
+            c.tag_bind("k%d" % key, "<Button-1>",
+                       lambda e, k=key: self.hud.root.after(1, self.hud._toast_click, k))
         self.top = t
         self.canvas = c
 
+    def height(self):
+        return TOAST_H * 2 + TOAST_GAP
+
+    def _visible(self):
+        return [k for k in (0, 1) if self.meta[k]["title"]]
+
     # ---- 画 --------------------------------------------------------------
-    def draw(self, title, sub):
+    def _draw(self, key):
+        """把某一层画出来（先删掉这一层的旧 item）。"""
         c = self.canvas
-        if c is None:
+        m = self.meta[key]
+        c.delete("k%d" % key)
+        if not m["title"] or m["y"] is None:
             return
-        c.delete("all")
-        badge = TOAST_BADGE if self.rank == 0 else TOAST_BADGE_SUB
-        c.create_rectangle(0, 0, TOAST_H, TOAST_H, fill=badge, outline="")
-        c.create_text(TOAST_H / 2.0, TOAST_H / 2.0 + 1, text=str(self.count),
-                      fill="#ffffff", font=self.hud.f_toast_num)
-        room = TOAST_W - TOAST_H - (self.hud.f_toast_sub.measure(sub) + 26 if sub else 22)
-        c.create_text(TOAST_H + 10, TOAST_H / 2.0,
-                      text=self.hud.ellipsize(title, self.hud.f_toast, max(60, room)),
-                      anchor="w", fill=TOAST_FG, font=self.hud.f_toast)
-        if sub:
-            c.create_text(TOAST_W - 12, TOAST_H / 2.0, text=sub, anchor="e",
-                          fill=TOAST_DIM, font=self.hud.f_toast_sub)
+        tag = "k%d" % key
+        y0 = m["y"]
+        badge = TOAST_BADGE if key == 0 else TOAST_BADGE_SUB
+        hud = self.hud
+        # 画布底色是抠像色（透明），所以整条底得自己画满
+        c.create_rectangle(0, y0, TOAST_W, y0 + TOAST_H, fill=TOAST_BG, outline="", tags=(tag,))
+        c.create_rectangle(0, y0, TOAST_H, y0 + TOAST_H, fill=badge, outline="", tags=(tag,))
+        c.create_text(TOAST_H / 2.0, y0 + TOAST_H / 2.0 + 1, text=str(m["count"]),
+                      fill="#ffffff", font=hud.f_toast_num, tags=(tag,))
+        room = TOAST_W - TOAST_H - (hud.f_toast_sub.measure(m["sub"]) + 26 if m["sub"] else 22)
+        c.create_text(TOAST_H + 10, y0 + TOAST_H / 2.0,
+                      text=hud.ellipsize(m["title"], hud.f_toast, max(60, room)),
+                      anchor="w", fill=TOAST_FG, font=hud.f_toast, tags=(tag,))
+        if m["sub"]:
+            c.create_text(TOAST_W - 12, y0 + TOAST_H / 2.0, text=m["sub"], anchor="e",
+                          fill=TOAST_DIM, font=hud.f_toast_sub, tags=(tag,))
 
-    # ---- 显示 / 收起 ------------------------------------------------------
-    def notify(self, row, sub_text, title):
-        self.count += 1
-        self.row = row
-        self.ensure()
-        self.draw(title, sub_text)
-        self.show()
-        if self.autohide_ms:
-            self._cancel()
-            self.job = self.hud.root.after(self.autohide_ms, self.fade_out, 0)
-
-    def show(self):
-        t = self.top
-        if t is None:
-            return
+    # ---- 窗口摆放 ---------------------------------------------------------
+    def _place_window(self):
+        """窗口只按「底行落点」摆一次；上面那层空着就自然透明。"""
+        bx, by = self.hud._toast_xy(0)
+        sw, sh = self.hud.root.winfo_screenwidth(), self.hud.root.winfo_screenheight()
+        h = self.height()
+        x = max(8, min(bx, sw - TOAST_W - 8))
+        # by 是底行左上角；整块窗往上多出一层，所以减去 SLOT_H
+        y = by - self.SLOT_H
+        if y < 8 or by + TOAST_H > sh - 8:
+            y = by + TOAST_H + TOAST_GAP - h + TOAST_H  # 翻到卡片下方时整体下移
+        y = max(8, min(y, sh - h - 8))
         try:
-            t.deiconify()
-            # 顺序同主窗：先置顶再摆位置，否则 Windows 会把无边框窗丢回 (0,0)
-            t.attributes("-topmost", True)
-            t.attributes("-alpha", 0.97)
-            t.lift()
-            self.displayed = True
-        except Exception:
-            log("toast 显示失败", traceback.format_exc())
-            return
-        self.hud._layout_toasts()
-
-    def place(self, x, y):
-        if self.top is None:
-            return
-        self.pos_x, self.pos_y = int(x), int(y)
-        try:
-            self.top.geometry("%dx%d+%d+%d" % (TOAST_W, TOAST_H, int(x), int(y)))
+            self.top.geometry("%dx%d+%d+%d" % (TOAST_W, h, int(x), int(y)))
         except Exception:
             pass
 
-    def slide_to(self, x, y, animate=True):
-        """挪到新位置；位置变了就滑过去（子任务那条被会话条顶起来时用）。"""
-        if self.top is None:
+    def _show_window(self):
+        t = self.top
+        t.deiconify()
+        # 顺序同主窗：先置顶再摆位置，否则无边框窗会被 Windows 丢回 (0,0)
+        t.attributes("-topmost", True)
+        t.attributes("-alpha", self.alpha)
+        self._place_window()
+        t.lift()
+
+    # ---- 对外 ------------------------------------------------------------
+    def notify(self, key, row, sub_text, title):
+        self.ensure()
+        m = self.meta[key]
+        m["count"] += 1
+        m["row"] = row
+        m["title"] = title
+        m["sub"] = sub_text
+        if m["y"] is None:
+            m["y"] = float(self.SLOT_H)        # 先落在底行，再由 relayout 归位
+        self._show_window()
+        self.relayout(animate=True)
+        if key == 1:
+            self._cancel(key)
+            m["job"] = self.hud.root.after(TOAST_SUB_MS, self._expire, key)
+
+    def relayout(self, animate=True):
+        """会话条占底行；子任务条在它上面一层。位置变了就滑过去。"""
+        vis = self._visible()
+        if not vis:
             return
-        cur = getattr(self, "pos_y", None)
-        if not animate or cur is None or abs(cur - y) < 1:
-            self.place(x, y)
-            return
-        x0, y0 = getattr(self, "pos_x", x), cur
+        target = {1: 0.0}                       # 子任务默认在上面那层
+        target[0] = float(self.SLOT_H)           # 会话永远在底行
+        if 1 in vis and 0 not in vis:
+            target[1] = float(self.SLOT_H)       # 只有子任务时它也落底行
+        for key in vis:
+            want = target[key]
+            cur = self.meta[key]["y"]
+            if cur is None or abs(cur - want) < 0.5:
+                self.meta[key]["y"] = want
+                self._draw(key)
+            elif animate and not self.meta[key].get("sliding"):
+                self._slide(key, want)
+            else:
+                self.meta[key]["y"] = want
+                self._draw(key)
+
+    def _slide(self, key, target):
+        m = self.meta[key]
+        start = m["y"]
+        delta = target - start
         steps = TOAST_SLIDE_STEPS
+        m["sliding"] = True
 
         def frame(step):
-            if self.top is None or not self.displayed:
+            if self.top is None or not m["title"]:
+                m["sliding"] = False
                 return
             t = step / float(steps)
-            # 和行划走同一套缓动：起步快、收尾缓
-            e = 1.0 - (1.0 - t) ** 2.2
-            self.place(x0 + (x - x0) * e, y0 + (y - y0) * e)
+            ease = 1.0 - (1.0 - t) ** 2.2       # 和行划走同一套缓动
+            m["y"] = start + delta * ease
+            self._draw(key)
             if step < steps:
                 self.hud.root.after(TOAST_SLIDE_STEP_MS, frame, step + 1)
+            else:
+                m["sliding"] = False
 
         frame(1)
 
-    def hide(self):
-        self._cancel()
-        self.count = 0
-        self.displayed = False
-        self.pos_x = self.pos_y = None
+    def hide(self, key):
+        self._cancel(key)
+        m = self.meta[key]
+        m.update({"row": None, "title": "", "sub": "", "count": 0, "y": None})
+        if self.canvas is not None:
+            self.canvas.delete("k%d" % key)
+        if not self._visible():
+            self.hide_all()
+
+    def hide_all(self):
+        for key in (0, 1):
+            self._cancel(key)
+            m = self.meta[key]
+            m.update({"row": None, "title": "", "sub": "", "count": 0, "y": None})
+            if self.canvas is not None:
+                self.canvas.delete("k%d" % key)
         if self.top is not None:
             try:
                 self.top.withdraw()
             except Exception:
                 pass
-        try:
-            self.hud._layout_toasts()
-        except Exception:
-            pass
 
-    def _cancel(self):
-        if self.job is not None:
+    def _cancel(self, key):
+        job = self.meta[key].get("job")
+        if job is not None:
             try:
-                self.hud.root.after_cancel(self.job)
+                self.hud.root.after_cancel(job)
             except Exception:
                 pass
-            self.job = None
+            self.meta[key]["job"] = None
 
-    def fade_out(self, step):
-        """淡出：alpha 逐步降到 0 再 withdraw（子任务那条专用）。"""
-        self.job = None
-        t = self.top
-        if t is None or not self.displayed:
+    def _expire(self, key):
+        """子任务条到点：还有人陪着就往上滑出去，只剩它就整窗淡出。"""
+        m = self.meta[key]
+        m["job"] = None
+        if not m["title"]:
+            return
+        others = [k for k in self._visible() if k != key]
+        if not others:
+            self._fade(0)
+            return
+
+        def frame(step):
+            if not m["title"] or self.top is None:
+                return
+            t = step / float(TOAST_SLIDE_STEPS)
+            m["y"] = self.SLOT_H - (self.SLOT_H + TOAST_H) * t
+            self._draw(key)
+            if step < TOAST_SLIDE_STEPS:
+                self.hud.root.after(TOAST_SLIDE_STEP_MS, frame, step + 1)
+            else:
+                self.hide(key)
+
+        frame(1)
+
+    def _fade(self, step):
+        """整窗淡出（只剩一条时用，纯改 alpha、不动窗口，不闪）。"""
+        if self.top is None:
             return
         if step >= TOAST_FADE_STEPS:
-            self.hide()
+            self.hide_all()
             return
         try:
-            t.attributes("-alpha", max(0.05, 0.97 * (1 - (step + 1) / float(TOAST_FADE_STEPS))))
+            self.top.attributes("-alpha", max(0.05, self.alpha * (1 - (step + 1) / float(TOAST_FADE_STEPS))))
         except Exception:
-            self.hide()
+            self.hide_all()
             return
-        self.job = self.hud.root.after(TOAST_FADE_STEP_MS, self.fade_out, step + 1)
+        self.hud.root.after(TOAST_FADE_STEP_MS, self._fade, step + 1)
 
 
 class Hud:
@@ -369,9 +449,8 @@ class Hud:
         self.prefs = prefs if isinstance(prefs, dict) else {}
         self.show_sub = bool(self.prefs.get("showSub", True))
         self.prev_status = {}
-        # 完成提示：会话一条（常驻到点掉）、子任务一条（自己淡出），互不覆盖。
-        self.toasts = [ToastSlot(self, rank=0, autohide_ms=0),
-                       ToastSlot(self, rank=1, autohide_ms=TOAST_SUB_MS)]
+        # 完成提示：会话一条（常驻到点掉）、子任务一条（自己走），共用一块透明底画布窗。
+        self.toasts = ToastStack(self)
         # 行的「划走」动画：被删掉的行走时画成幽灵，下面的行往上顶
         self.ghost = None        # {"row","y","dx","fade"}
         self.anim_dy = {}        # rowId -> 额外下移像素（正在往上顶）
@@ -988,38 +1067,28 @@ class Hud:
         return tx, ty
 
     def _layout_toasts(self, animate=True):
-        """排提示条：新的一条永远在最下面那行，旧的被顶上去。
-
-        子任务先来时独自占底行；会话完成时插到最下面，把子任务那条顶到上一行。
-        """
-        session, sub = self.toasts
-        bx, by = self._toast_xy(0)
-        if session.displayed:
-            session.slide_to(bx, by, animate)
-            if sub.displayed:
-                sub.slide_to(bx, by - (TOAST_H + TOAST_GAP), animate)
-        elif sub.displayed:
-            sub.slide_to(bx, by, animate)
+        """排提示条：新的一条永远在最下面那行，旧的被顶上去（排版逻辑在 ToastStack 里）。"""
+        self.toasts.relayout(animate)
 
     def _notify(self, row):
-        """完成一条就弹提示：会话走第一条（常驻到点掉），子任务/后台命令走第二条（自己淡出）。"""
+        """完成一条就弹提示：会话走第 0 条（常驻到点掉），子任务/后台命令走第 1 条（自己走）。"""
         started = row.get("startedAt")
         finished = row.get("finishedAt")
         dur = fmt_dur(finished - started) if started and finished and finished >= started else ""
         if row.get("status") == "error":
             dur = dur or "出错"
-        slot = self.toasts[1] if self._is_sub(row) else self.toasts[0]
-        if slot.rank == 1:
+        key = 1 if self._is_sub(row) else 0
+        if key == 1:
             dur = (dur + " · ") if dur else ""
             dur += "子任务"
-        slot.notify(row, dur, row.get("title") or "任务")
+        self.toasts.notify(key, row, dur, row.get("title") or "任务")
 
     def _is_sub(self, row):
         return bool(row.get("sub")) or row.get("kind") in ("sub", "job")
 
-    def _toast_click(self, slot):
+    def _toast_click(self, key):
         """点提示条：把目标会话记进 jump.json（客户端插件会读它并切过去），再把应用拉到前台。"""
-        row = slot.row or {}
+        row = (self.toasts.meta.get(key) or {}).get("row") or {}
         sid = str(row.get("id") or "")
         if sid.startswith("s:"):
             sid = sid[2:]
@@ -1031,12 +1100,14 @@ class Hud:
         except Exception:
             log("写 jump.json 失败", traceback.format_exc())
         self._focus_app()
-        slot.hide()
+        self.toasts.hide(key)
 
     def _hide_toast(self, slot=None):
-        """不给 slot 就全收（退出/重置时用）。"""
-        for item in (self.toasts if slot is None else [slot]):
-            item.hide()
+        """不给 key 就全收（退出/重置时用）。"""
+        if slot is None:
+            self.toasts.hide_all()
+        else:
+            self.toasts.hide(slot)
 
     def _focus_app(self):
         """把 DSH 主窗口拉到前台（不改变它的内部导航）。"""
@@ -1324,7 +1395,7 @@ class Hud:
             y = max(y, self.ghost.get("h_total", 0) - (8 + 24 + RAIL_H + 10))
         y += 8
         c.create_text(pad, y + 2, anchor="nw", font=self.f_micro, fill=INK3,
-                      text=track("TASK HUD · V0.4.7"))
+                      text=track("TASK HUD · V0.4.8"))
         y += 24
         y += RAIL_H + 10
         self.content_h = y
