@@ -132,6 +132,35 @@ DSH 跑长任务时，主窗口经常被切到别的软件后面。这个插件�
 
 这样宿主崩了不会留一个僵尸窗，窗挂了 Host 也会补一个。
 
+## 在窗上直接批准和回答
+
+窗口不只是显示器。需要你拍板的时候，卡片会换成一张待办：
+
+- **批准/拒绝工具调用**：卡片上写清工具名、工作目录和参数摘要，两个按钮直接下发决定。
+  决定走的是 GUI 自己那条审批通道，所以两边永远一致——在窗上批了，聊天窗口里的提示不会留着。
+- **回答提问**（`ask_user_question`）：单选、多选和自由输入都支持，回车提交。
+
+协议同样是文件握手，方向反过来——待决项跟着 `state.json` 下发，你的回答落成一个小文件：
+
+| 路径 | 写入方 | 读取方 | 内容 |
+| --- | --- | --- | --- |
+| `state.json` 里的 `approval` / `question` 字段 | Host | 窗口 | 待决项 id、工具名、目录、参数摘要、选项列表 |
+| `~/.dsh/task-hud/decide/<approvalId>.json` | 窗口 | Host | 审批决定 `{"id","decision":"allow"\|"deny","at"}` |
+| `~/.dsh/task-hud/answer/<questionId>.json` | 窗口 | Host | 提问回答 `{"id","selected":[标签...],"at"}` |
+| `~/.dsh/task-hud/approval-bridge.json` | Host | 人 | 最近一次审批桥接的诊断快照 |
+| `~/.dsh/task-hud/question-bridge.json` | Host | 人 | 最近一次提问桥接的诊断快照 |
+
+Host 主循环每 500ms 扫一遍 `decide/` 和 `answer/`，替用户回答对应的那次审批/提问，然后把文件删掉。
+决定和 GUI 自己的对话框是**赛跑**关系，谁先到用谁：在 DSH 界面里点了照常走，点窗上的按钮也立刻生效。
+原生那一路失败（没有应答者、客户端断开）不算定局，仍然继续等窗上的回答——否则窗上点了等于没点。
+文件名带 id，所以上一轮留下的文件不会误答当前这一轮。
+
+只要你没点过 × 收起，窗就一直挂着；而**一旦有东西等你拍板，窗会被强制请回桌面**——
+点了 × 也不管用，因为这里是唯一能按「批准」的地方。`running` 归零不影响这件事：判断依据是
+`state.json` 里的 `counts.waiting`，不是正在跑的任务数。
+
+每一轮批准/拒绝/回答的往返都会记一行到 `~/.dsh/task-hud/act.log`，卡片卡住时不用挂调试器也能看出断在哪一步。
+
 ## 运行条件
 
 需要机器上有**带 tkinter 的 Python**。插件会按顺序试：环境变量 `DSH_TASK_HUD_PYTHON` 指定的解释器、
@@ -153,10 +182,16 @@ DSH 跑长任务时，主窗口经常被切到别的软件后面。这个插件�
 | `~/.dsh/task-hud/window-pos.json` | 窗口上次的位置 |
 | `~/.dsh/task-hud/prefs.json` | 选项（是否显示子任务） |
 | `~/.dsh/task-hud/jump.json` | 点了提示条之后要跳去的会话（客户端脚本读它） |
+| `~/.dsh/task-hud/decide/<id>.json` | 你在窗上给的审批决定（Host 捡走即删） |
+| `~/.dsh/task-hud/answer/<id>.json` | 你在窗上给的提问回答（Host 捡走即删） |
+| `~/.dsh/task-hud/approval-bridge.json` | 最近一次审批桥接的诊断快照 |
+| `~/.dsh/task-hud/question-bridge.json` | 最近一次提问桥接的诊断快照 |
+| `~/.dsh/task-hud/act.log` | 批准/拒绝/回答的往返流水 |
 | `~/.dsh/task-hud/window.log` | 窗口异常时才有内容（设 `DSH_TASK_HUD_DEBUG=1` 可打开逐帧调试日志） |
 
 ## 隐私与开销
 
 - 只读本地状态：不联网、不写会话内容、不注册任何工具、不改 DSH 行为。
-- 标题只取消息文字的前 80 个字符，token 数字是计数不是内容。
+- 标题用的是 DSH 自己显示的那个会话名，token 数字是计数不是内容。
+- 在窗上按批准/拒绝/回答时才会写 `answer.json`，其余时间只读。
 - 窗口空闲时只是每秒动一下心跳，几乎不占 CPU；有任务时 60ms 一帧，画几条几像素的矩形。
