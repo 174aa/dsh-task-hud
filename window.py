@@ -15,6 +15,7 @@ argv[1] 指定状态目录（默认 ~/.dsh/task-hud），所有文件都在那�
 发丝细线、拉丁大字距小型大写（R H I N E · L A B 那种排版），圆角卡片。
 """
 
+import ctypes
 import json
 import os
 import sys
@@ -28,9 +29,17 @@ HOST_HB = os.path.join(DIR, "host-heartbeat")
 WIN_HB = os.path.join(DIR, "window-heartbeat")
 POS_FILE = os.path.join(DIR, "window-pos.json")
 DISMISSED = os.path.join(DIR, "dismissed")
+# 批准 / 拒绝写这里：decide/<approvalId>.json = {"id","decision":"allow|deny","at"}
+# Host 半边每 500ms 扫一遍、替用户回答那次审批，然后把文件删掉。
+DECIDE_DIR = os.path.join(DIR, "decide")
+# 回答 ask_user_question 写这里：answer/<questionId>.json = {"id","selected":[标签...],"at"}
+# Host 半边每 500ms 扫一遍、把它当成这次提问的回答，然后把文件删掉。
+ANSWER_DIR = os.path.join(DIR, "answer")
 
 WIDTH = 404
 RADIUS = 16
+# 用来核对「像素字号 == 原点数字号」的样本串：中英数混排，覆盖这窗真正会画的东西
+FONT_PROBE = "检查任务 ops_bash 12:34 · 上下文 9%"
 
 # ── 纸面色板 ────────────────────────────────────────────────────────────────
 PAPER = "#ece9df"      # 暖白纸面
@@ -96,6 +105,88 @@ except Exception:
     pass
 
 
+# ── 多显示器 ────────────────────────────────────────────────────────────────
+# Tk 的 winfo_screenwidth()/height() 只报**主**显示器。这窗原来所有边界都用它算，
+# 于是往副屏一拖就被钳回主屏（副屏坐标是负的或超出主屏宽度，全被 max/min 吃掉）。
+# 这里直接问 Win32 要全部显示器的工作区，再按给定点挑出它落在哪一块。
+
+class _RECT(ctypes.Structure):
+    _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long),
+                ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
+
+
+class _MONITORINFO(ctypes.Structure):
+    _fields_ = [("cbSize", ctypes.c_ulong), ("rcMonitor", _RECT),
+                ("rcWork", _RECT), ("dwFlags", ctypes.c_ulong)]
+
+
+_MONITORS = None     # 缓存：(x, y, w, h) 的列表；显示器插拔/改分辨率后失效重取
+_MONITORS_AT = 0.0
+
+
+def _enum_monitors():
+    """所有显示器的工作区（去掉任务栏那块）的 (x, y, w, h)。"""
+    global _MONITORS, _MONITORS_AT
+    now = time.time()
+    if _MONITORS is not None and now - _MONITORS_AT < 5.0:
+        return _MONITORS
+    out = []
+    try:
+        user32 = ctypes.windll.user32
+        proc = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
+                                  ctypes.POINTER(_RECT), ctypes.c_double)
+
+        def cb(hmon, hdc, rect, data):
+            info = _MONITORINFO()
+            info.cbSize = ctypes.sizeof(_MONITORINFO)
+            if user32.GetMonitorInfoW(hmon, ctypes.byref(info)):
+                r = info.rcWork
+                out.append((int(r.left), int(r.top),
+                            int(r.right - r.left), int(r.bottom - r.top)))
+            else:
+                r = rect.contents
+                out.append((int(r.left), int(r.top),
+                            int(r.right - r.left), int(r.bottom - r.top)))
+            return 1
+
+        user32.EnumDisplayMonitors(0, None, proc(cb), 0)
+    except Exception as e:
+        log("枚举显示器失败，退化为主屏", e)
+    if not out:
+        try:
+            root = tk._default_root
+            if root is not None:
+                out = [(0, 0, root.winfo_screenwidth(), root.winfo_screenheight())]
+        except Exception:
+            pass
+    _MONITORS = out
+    _MONITORS_AT = now
+    return out
+
+
+def work_area_at(x, y):
+    """包含 (x, y) 的那块显示器的工作区；都不包含就取最近的一块。"""
+    mons = _enum_monitors()
+    if not mons:
+        return (0, 0, 2048, 1152)
+    if isinstance(x, (int, float)) and isinstance(y, (int, float)):
+        for (mx, my, mw, mh) in mons:
+            if mx <= x < mx + mw and my <= y < my + mh:
+                return (mx, my, mw, mh)
+    # 落在所有显示器之外（比如被拖到缝里）：按中心点距离挑最近的
+    cx = x if isinstance(x, (int, float)) else 0
+    cy = y if isinstance(y, (int, float)) else 0
+    return min(mons, key=lambda m: (m[0] + m[2] / 2.0 - cx) ** 2 + (m[1] + m[3] / 2.0 - cy) ** 2)
+
+
+def clamp_rect(x, y, w, h):
+    """把一块 (x, y, w, h) 钳到它所在显示器的工作区里，留 8px 缝。"""
+    ax, ay, aw, ah = work_area_at(x + max(0, w) / 2.0 if isinstance(x, (int, float)) else x, y)
+    nx = max(ax + 8, min(int(x), ax + aw - w - 8))
+    ny = max(ay + 8, min(int(y), ay + ah - h - 8))
+    return nx, ny
+
+
 def read_json(path):
     try:
         # utf-8-sig：别的工具往这个目录里写过带 BOM 的文件时也别读挂
@@ -159,6 +250,40 @@ def fmt_tok(n):
     if n < 1000000:
         return "%.1fk" % (n / 1000.0)
     return "%.1fM" % (n / 1000000.0)
+
+
+def wrap_text(text, font, max_px):
+    """把一段文字按**像素宽**折成多行。
+
+    中文没有空格，按词折会整段折不动，所以这里逐字符累加：
+    每加一个字就量一次宽度，超了就另起一行。英文单词如果正好被切断，
+    退回到上一个空格处断开，避免把单词劈成两半。
+    """
+    text = str(text or "")
+    if not text or max_px <= 0:
+        return [text] if text else [""]
+    lines = []
+    cur = ""
+    for ch in text:
+        if ch == "\n":
+            lines.append(cur)
+            cur = ""
+            continue
+        trial = cur + ch
+        if cur and font.measure(trial) > max_px:
+            # 英文单词尽量整词换行：退到最近一个空格
+            cut = cur.rfind(" ")
+            if cut > 0 and all(c.isascii() for c in cur[cut:]):
+                lines.append(cur[:cut])
+                cur = cur[cut + 1:] + ch
+            else:
+                lines.append(cur)
+                cur = ch
+        else:
+            cur = trial
+    if cur:
+        lines.append(cur)
+    return lines or [""]
 
 
 def track(text, gap=" ", word_gap="    "):
@@ -269,14 +394,14 @@ class ToastStack:
     def _place_window(self):
         """窗口只按「底行落点」摆一次；上面那层空着就自然透明。"""
         bx, by = self.hud._toast_xy(0)
-        sw, sh = self.hud.root.winfo_screenwidth(), self.hud.root.winfo_screenheight()
+        ax, ay, aw, ah = work_area_at(bx + TOAST_W / 2.0, by + TOAST_H / 2.0)
         h = self.height()
-        x = max(8, min(bx, sw - TOAST_W - 8))
+        x = max(ax + 8, min(bx, ax + aw - TOAST_W - 8))
         # by 是底行左上角；整块窗往上多出一层，所以减去 SLOT_H
         y = by - self.SLOT_H
-        if y < 8 or by + TOAST_H > sh - 8:
+        if y < ay + 8 or by + TOAST_H > ay + ah - 8:
             y = by + TOAST_H + TOAST_GAP - h + TOAST_H  # 翻到卡片下方时整体下移
-        y = max(8, min(y, sh - h - 8))
+        y = max(ay + 8, min(y, ay + ah - h - 8))
         try:
             self.top.geometry("%dx%d+%d+%d" % (TOAST_W, h, int(x), int(y)))
         except Exception:
@@ -427,6 +552,14 @@ class Hud:
         self.rows = []
         self.sig = None
         self.items = {}        # row id -> dict(ids of canvas items)
+        self.approval_slots = []   # 本帧「拒绝 / 批准」按钮的落点
+        self.current_approval = None   # 这两个按钮当前在回答哪一条审批
+        self.decided = {}              # 已点过的审批 id -> 时间，防止按钮复活
+        # 提问（ask_user_question）：一行选项按钮，回答写进 answer/<id>.json
+        self.question_slots = []       # 本帧选项按钮的落点
+        self.current_question = None   # 这排按钮当前在回答哪一个问题
+        self.answered = {}             # 已答过的提问 id -> 时间，防止按钮复活
+        self.opt_buttons = []          # 用来画选项的子控件，每帧按需重建
         self.collapsed = False
         self.pos = {"x": None, "y": None}
         self.dock = None          # None | 'left' | 'right' | 'top' | 'bottom'
@@ -455,8 +588,12 @@ class Hud:
         self.ghost = None        # {"row","y","dx","fade"}
         self.anim_dy = {}        # rowId -> 额外下移像素（正在往上顶）
         self.anim_job = None
+        # 主屏 DPI：_pixel_font 用它把点数换算成像素；Tk 自己算不了（PMv2 下
+        # winfo_fpixels('1i') 永远只报主屏的值），所以进程启动时量一次存着。
+        self._dpi = None
 
         self._setup_window()
+        self._dpi = self._query_dpi()
         self._setup_fonts()
         self._build()
         self._restore_pos()
@@ -483,6 +620,63 @@ class Hud:
             pass
         r.withdraw()
 
+    def _query_dpi(self):
+        """问 Win32 主屏的真实 DPI。
+
+        PMv2 生效后 Tk 的 `winfo_fpixels('1i')` 仍只报主屏，且用的是进程启动时的
+        换算；这里直接问 `GetDpiForWindow`，拿不到就退回 96。
+        """
+        try:
+            import ctypes
+            hwnd = self.root.winfo_id()
+            dpi = ctypes.windll.user32.GetDpiForWindow(hwnd)
+            if dpi:
+                return float(dpi)
+        except Exception:
+            pass
+        try:
+            return float(self.root.winfo_fpixels("1i"))
+        except Exception:
+            return 96.0
+
+    def _pixel_font(self, family, pt, **kw):
+        """按**像素**而不是点数定字号（负值 = 像素）。
+
+        点值会被 Tk 用「进程启动那一刻主屏的 DPI」换算成像素，比例此后不变；
+        窗口搬到另一块 DPI 不同的屏时，DWM 只能把整块窗当位图缩放（404px 的卡片
+        在 96dpi 副屏上被压成 323px），字因此发虚。这里先量出该点数在主屏上的实际
+        像素度量，再取等高同 ascent 的负值字号 —— 换到哪块屏都按真实像素直接画。
+        """
+        probe = None
+        try:
+            probe = tkfont.Font(family=family, size=pt, **kw)
+            want_ls, want_asc = probe.metrics("linespace"), probe.metrics("ascent")
+            # 光比行高不够：有些像素值行高相同、字宽却窄一截（14px 与 15px 都报
+            # 20/16，但「检查任务」宽 56 对 60）。带上字串宽度一起比，才是真等价。
+            want_w = probe.measure(FONT_PROBE)
+        except Exception:
+            return tkfont.Font(family=family, size=pt, **kw)
+        dpi = self._dpi or 96.0
+        target_px = max(8, int(round(pt * dpi / 72.0)))
+        best_score, best = None, probe
+        loose = None
+        for px in range(max(6, target_px - 8), target_px + 9):
+            try:
+                f = tkfont.Font(family=family, size=-px, **kw)
+            except Exception:
+                continue
+            ls, asc = f.metrics("linespace"), f.metrics("ascent")
+            w = f.measure(FONT_PROBE)
+            if ls == want_ls and asc == want_asc:
+                if w == want_w:
+                    return f
+                if loose is None:
+                    loose = f
+            score = abs(ls - want_ls) * 4 + abs(asc - want_asc) + abs(w - want_w)
+            if best_score is None or score < best_score:
+                best_score, best = score, f
+        return loose or best
+
     def _setup_fonts(self):
         fams = set()
         try:
@@ -502,18 +696,21 @@ class Hud:
         cjk = pick("Noto Sans SC", "Source Han Sans SC", "Microsoft YaHei UI", "Segoe UI")
         cjk_light = pick("Noto Sans SC Light", "Noto Sans SC DemiLight", "Microsoft YaHei UI Light", cjk)
         latin = pick("Bahnschrift", "Segoe UI", "Arial")
+        F = self._pixel_font
 
-        self.f_big = tkfont.Font(family=cjk_black, size=13)
-        self.f_count = tkfont.Font(family=latin, size=9, weight="bold")
-        self.f_title = tkfont.Font(family=cjk_black, size=10)
-        self.f_meta = tkfont.Font(family=cjk_light, size=8)
-        self.f_num = tkfont.Font(family=latin, size=8)
-        self.f_micro = tkfont.Font(family=latin, size=7)
-        self.f_micro_b = tkfont.Font(family=latin, size=7, weight="bold")
+        self.f_big = F(cjk_black, 13)
+        self.f_count = F(latin, 9, weight="bold")
+        self.f_title = F(cjk_black, 10)
+        self.f_meta = F(cjk_light, 8)
+        self.f_num = F(latin, 8)
+        self.f_micro = F(latin, 7)
+        self.f_micro_b = F(latin, 7, weight="bold")
+        # 审批按钮上的「批准 / 拒绝」：比第二行略大一号，得看得清、点得准
+        self.f_btn = F(cjk, 8, weight="bold")
         # 完成提示条
-        self.f_toast = tkfont.Font(family=cjk, size=9)
-        self.f_toast_num = tkfont.Font(family=latin, size=10, weight="bold")
-        self.f_toast_sub = tkfont.Font(family=latin, size=8)
+        self.f_toast = F(cjk, 9)
+        self.f_toast_num = F(latin, 10, weight="bold")
+        self.f_toast_sub = F(latin, 8)
 
     def _build(self):
         self.canvas = tk.Canvas(self.root, bg=PAPER, highlightthickness=0, bd=0,
@@ -539,6 +736,192 @@ class Hud:
         # 「显示子任务」做成看得见的小按钮，挂在计数行右侧
         self.btn_sub = self._mini_button("sub", WIDTH - 26, SUB_BTN_Y, self._toggle_sub,
                                         active=self.show_sub)
+        # 审批用的两个按钮：常驻，平时 place_forget，有审批时由 _patch_buttons 摆出来
+        self.approval_slots = []
+        self.btn_deny = self._approval_button("拒绝", "deny")
+        self.btn_allow = self._approval_button("批准", "allow")
+
+    def _approval_button(self, label, decision):
+        """一个带底色的文字按钮；点了就把决定写进 decide/<id>.json。
+
+        「批准」是主操作：实心荧光底 + 近黑字，落在最右侧；
+        「拒绝」是次操作：纸底 + 发丝描边，悬停时字描线转成警示红。
+        """
+        f = self.f_btn
+        bw, bh = f.measure(label) + 22, f.metrics("linespace") + 9
+        primary = (decision == "allow")
+        face = LIME if primary else PAPER_HI
+        cv = tk.Canvas(self.root, width=bw, height=bh, bg=face,
+                       highlightthickness=0, bd=0)
+        txt = INK
+        edge = LIME if primary else RULE
+        self.rrect(cv, 1, 1, bw - 1, bh - 1, face)
+        box = cv.create_rectangle(1, 1, bw - 2, bh - 2, outline=edge, width=1)
+        t = cv.create_text(bw / 2.0, bh / 2.0, text=label, fill=txt, font=f)
+        cv.box = box
+        cv.label = t
+        cv.decision = decision
+        cv.face = face
+        cv.want = bw, bh
+
+        def on_click(_e=None):
+            # 延后一拍：避免在事件派发过程中重建整张画布
+            self.root.after(1, lambda: self._answer_approval(cv.decision))
+
+        def hover(on):
+            try:
+                if primary:
+                    cv.configure(bg=LIME_DIM if on else LIME)
+                    cv.itemconfigure(box, outline=LIME_DIM if on else LIME)
+                else:
+                    cv.itemconfigure(box, outline=ERR if on else RULE)
+                    cv.itemconfigure(t, fill=ERR if on else INK)
+            except Exception:
+                pass
+
+        cv.bind("<Button-1>", on_click)
+        cv.bind("<Enter>", lambda e: hover(True))
+        cv.bind("<Leave>", lambda e: hover(False))
+        # 按下时给一点下沉反馈（按钮是子控件，压暗底色比改字色更像实物）。
+        # 注意：Tk 里 <Button-1> 与 <ButtonPress-1> 是**同一个事件**，不加 add="+"
+        # 就等于把上面那条 on_click 覆盖掉 —— 按钮会变成只会变色、点了没反应。
+        cv.bind("<ButtonPress-1>", lambda e: self._btn_press(cv, True), add="+")
+        cv.bind("<ButtonRelease-1>", lambda e: self._btn_press(cv, False), add="+")
+        return cv
+
+    def _btn_press(self, cv, down):
+        """按下/松开时把按钮底色压暗一档，给一次触感反馈。"""
+        try:
+            face = getattr(cv, "face", PAPER_HI)
+            if down:
+                cv.configure(bg=PAPER if face == PAPER_HI else LIME_DIM)
+            else:
+                cv.configure(bg=face)
+        except Exception:
+            pass
+
+    def _answer_approval(self, decision):
+        """把「批准 / 拒绝」写进 decide/ 目录，Host 半边下一拍就把它当成这次审批的回答。"""
+        ap = self.current_approval or {}
+        aid = ap.get("id")
+        if not aid:
+            return
+        try:
+            os.makedirs(DECIDE_DIR, exist_ok=True)
+            path = os.path.join(DECIDE_DIR, "%s.json" % str(aid).replace("/", "_"))
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"id": str(aid), "decision": decision,
+                           "at": int(time.time() * 1000)}, f)
+            os.replace(tmp, path)      # 原子落盘：Host 侧不会读到半截文件
+            log("approval-answer", aid, decision, path)
+            # 记下已经回答过的：Host 那边把这条审批摘掉有几百毫秒延迟，
+            # 期间快照里还带着它，不记的话按钮会重新冒出来让人点第二次。
+            self.decided[str(aid)] = time.time()
+            cut = time.time() - 120
+            self.decided = {k: v for k, v in self.decided.items() if v >= cut}
+        except Exception as e:
+            log("写审批决定失败", e)
+            return
+        self.current_approval = None
+        # 立刻把两个按钮收起来，别让用户以为还能再点一次
+        for w in (getattr(self, "btn_allow", None), getattr(self, "btn_deny", None)):
+            try:
+                w.place_forget()
+            except Exception:
+                pass
+        self.sig = None
+        self.apply()
+
+    # ── 提问（ask_user_question） ───────────────────────────────────────────
+
+    def _option_button(self, label, question_id, primary=False, width=None):
+        """一个可点的选项按钮；点了就把选中的标签写进 answer/<questionId>.json。
+
+        选项是 DSH 那边给的标签，可能很短也可能是一整句方案名。太长的标签会自动
+        折成多行（中文没有空格，按字符折），按钮高度跟着行数长高。
+        """
+        f = self.f_btn
+        pad_x = 11                    # 文字与按钮边框之间的左右留白
+        avail = None
+        if width is not None:
+            avail = max(40, int(width) - pad_x * 2)
+        lines = wrap_text(str(label), f, avail) if avail else [str(label)]
+        text_w = max(f.measure(line) for line in lines)
+        line_h = f.metrics("linespace")
+        # 给了宽度就占满那一行：选项竖排时参差不齐的按钮宽度很难看，
+        # 统一成一条整栏才像一份可读的选项列表。
+        bw = int(width) if width else text_w + pad_x * 2
+        bh = line_h * len(lines) + 9
+        face = LIME if primary else PAPER_HI
+        cv = tk.Canvas(self.root, width=bw, height=bh, bg=face,
+                       highlightthickness=0, bd=0)
+        edge = LIME if primary else RULE
+        self.rrect(cv, 1, 1, bw - 1, bh - 1, face)
+        box = cv.create_rectangle(1, 1, bw - 2, bh - 2, outline=edge, width=1)
+        # 文字左对齐：多行标签居中排会很乱，左对齐才像一份可读的选项列表
+        t = cv.create_text(pad_x, (bh - line_h * len(lines)) / 2.0 + line_h / 2.0,
+                           anchor="w", text="\n".join(lines), fill=INK, font=f,
+                           justify="left")
+        cv.box = box
+        cv.label = t
+        cv.option = str(label)
+        cv.qid = str(question_id)
+        cv.face = face
+        cv.want = bw, bh
+        cv.primary = primary
+
+        def on_click(_e=None):
+            self.root.after(1, lambda: self._answer_question(cv.qid, cv.option))
+
+        def hover(on):
+            try:
+                if primary:
+                    cv.configure(bg=LIME_DIM if on else LIME)
+                    cv.itemconfigure(box, outline=LIME_DIM if on else LIME)
+                else:
+                    cv.itemconfigure(box, outline=INK if on else RULE)
+            except Exception:
+                pass
+
+        cv.bind("<Button-1>", on_click)
+        cv.bind("<Enter>", lambda e: hover(True))
+        cv.bind("<Leave>", lambda e: hover(False))
+        # 同 _approval_button：<ButtonPress-1> 与 <Button-1> 是同一事件，必须 add="+"
+        cv.bind("<ButtonPress-1>", lambda e: self._btn_press(cv, True), add="+")
+        cv.bind("<ButtonRelease-1>", lambda e: self._btn_press(cv, False), add="+")
+        return cv
+
+    def _answer_question(self, question_id, label):
+        """把选中的选项写进 answer/ 目录，Host 半边下一拍就拿它回答 DSH 的问题。"""
+        qid = str(question_id or "")
+        if not qid or not label:
+            return
+        try:
+            os.makedirs(ANSWER_DIR, exist_ok=True)
+            path = os.path.join(ANSWER_DIR, "%s.json" % qid.replace("/", "_"))
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"id": qid, "selected": [str(label)],
+                           "at": int(time.time() * 1000)}, f, ensure_ascii=False)
+            os.replace(tmp, path)      # 原子落盘：Host 侧不会读到半截文件
+            # 点了就落一行：出问题时能确认「窗真的写了文件」，把问题定位到 Host 那半边
+            log("question-answer", qid, label, path)
+            # 和审批同理：Host 摘掉这条提问有几百毫秒延迟，记下来免得按钮复活
+            self.answered[qid] = time.time()
+            cut = time.time() - 120
+            self.answered = {k: v for k, v in self.answered.items() if v >= cut}
+        except Exception as e:
+            log("写提问回答失败", e)
+            return
+        self.current_question = None
+        for w in getattr(self, "opt_buttons", []):
+            try:
+                w.place_forget()
+            except Exception:
+                pass
+        self.sig = None
+        self.apply()
 
     def _mini_button(self, kind, cx, cy, handler, active=None):
         size = 18
@@ -588,19 +971,21 @@ class Hud:
 
     def _restore_pos(self):
         p = read_json(POS_FILE) or {}
-        sw = self.root.winfo_screenwidth()
-        sh = self.root.winfo_screenheight()
         x = p.get("x")
         y = p.get("y")
         if not isinstance(x, (int, float)) or not isinstance(y, (int, float)):
-            x, y = sw - WIDTH - 24, 72
-        x = max(-WIDTH + 60, min(int(x), sw - 60))
-        y = max(0, min(int(y), sh - 60))
+            # 没存过位置：落在主屏右上
+            ax, ay, aw, ah = work_area_at(0, 0)
+            x, y = ax + aw - WIDTH - 24, ay + 72
+        # 拖到哪块屏就留在哪块屏：只钳进**那块**显示器的工作区
+        ax, ay, aw, ah = work_area_at(x, y)
+        x = max(ax - WIDTH + 60, min(int(x), ax + aw - 60))
+        y = max(ay, min(int(y), ay + ah - 60))
         self.pos["x"], self.pos["y"] = int(x), int(y)
         dock = p.get("dock")
         if dock in ("left", "right", "top", "bottom"):
             self.dock = dock
-        debug("pos", self.pos, "dock", self.dock, "screen", sw, sh)
+        debug("pos", self.pos, "dock", self.dock, "area", (ax, ay, aw, ah))
 
     def _save_pos(self):
         try:
@@ -618,16 +1003,17 @@ class Hud:
             return
         h = max(56, int(self.content_h or 56))
         x, y = int(self.pos["x"]), int(self.pos["y"])
-        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        # 吸边用「当前这块显示器」的边界；主屏之外的副屏坐标是负的，用主屏尺寸钳会被拉回去
+        ax, ay, aw, ah = work_area_at(x + WIDTH / 2.0, y + h / 2.0)
         # 吸在某条边上时，那条边上的坐标由屏幕决定，不由拖出来的位置决定
         if self.dock == "right":
-            x = sw - WIDTH
+            x = ax + aw - WIDTH
         elif self.dock == "left":
-            x = 0
+            x = ax
         elif self.dock == "top":
-            y = 0
+            y = ay
         elif self.dock == "bottom":
-            y = sh - h
+            y = ay + ah - h
         # 尺寸和位置都没变就别再调 geometry 了：动画每 16ms 一次，这一步很贵
         same = (self.height == h and self.pos["x"] == x and self.pos["y"] == y
                 and self.root.winfo_width() == WIDTH and self.root.winfo_height() == h)
@@ -657,25 +1043,27 @@ class Hud:
 
     def _strip_rect(self):
         """窄条的 (宽, 高, x, y)：竖着贴左右边，横着贴上下边。"""
-        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        ax, ay, aw, ah = work_area_at(int(self.pos["x"] or 0) + WIDTH / 2.0,
+                                      int(self.pos["y"] or 0))
         if self.dock in ("left", "right"):
             h = min(STRIP_H, max(96, int(self.content_h or STRIP_H)))
-            y = int(self.pos["y"] or 80)
-            y = max(24, min(y, sh - h - 24))
-            x = 0 if self.dock == "left" else sw - STRIP_W
+            y = int(self.pos["y"] or ay + 80)
+            y = max(ay + 24, min(y, ay + ah - h - 24))
+            x = ax if self.dock == "left" else ax + aw - STRIP_W
             return STRIP_W, h, x, y
         w = min(STRIP_BAR, WIDTH)
-        x = int(self.pos["x"] or 80)
-        x = max(24, min(x, sw - w - 24))
-        y = 0 if self.dock == "top" else sh - STRIP_W
+        x = int(self.pos["x"] or ax + 80)
+        x = max(ax + 24, min(x, ax + aw - w - 24))
+        y = ay if self.dock == "top" else ay + ah - STRIP_W
         return w, STRIP_W, x, y
 
     def _nearest_edge(self):
-        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
         x, y = int(self.pos["x"] or 0), int(self.pos["y"] or 0)
         h = max(56, int(self.content_h or 56))
+        ax, ay, aw, ah = work_area_at(x + WIDTH / 2.0, y + h / 2.0)
         cx, cy = x + WIDTH / 2.0, y + h / 2.0
-        cand = {"left": cx, "right": sw - cx, "top": cy, "bottom": sh - cy}
+        cand = {"left": cx - ax, "right": ax + aw - cx,
+                "top": cy - ay, "bottom": ay + ah - cy}
         return min(cand, key=cand.get)
 
     def _collapse_to_dock(self):
@@ -683,7 +1071,8 @@ class Hud:
             return
         self.docked = True
         for b in (getattr(self, "btn_collapse", None), getattr(self, "btn_close", None),
-                  getattr(self, "btn_sub", None)):
+                  getattr(self, "btn_sub", None), getattr(self, "btn_allow", None),
+                  getattr(self, "btn_deny", None)):
             if b is not None:
                 try:
                     b.place_forget()
@@ -779,17 +1168,17 @@ class Hud:
         if not self.drag:
             return
         self.drag = None
-        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
         x, y = int(self.pos["x"]), int(self.pos["y"])
         h = max(56, int(self.content_h or 56))
+        ax, ay, aw, ah = work_area_at(x + WIDTH / 2.0, y + h / 2.0)
         dock = None
-        if x <= DOCK_SNAP:
+        if x <= ax + DOCK_SNAP:
             dock = "left"
-        elif x + WIDTH >= sw - DOCK_SNAP:
+        elif x + WIDTH >= ax + aw - DOCK_SNAP:
             dock = "right"
-        elif y <= DOCK_SNAP:
+        elif y <= ay + DOCK_SNAP:
             dock = "top"
-        elif y + h >= sh - DOCK_SNAP:
+        elif y + h >= ay + ah - DOCK_SNAP:
             dock = "bottom"
         self.dock = dock
         debug("drag-end", self.pos, "dock", self.dock)
@@ -870,7 +1259,12 @@ class Hud:
         if self.anim_job is not None:
             return
 
-        sig = tuple((r.get("id"), r.get("status"), r.get("title"), r.get("kind")) for r in rows)
+        # 审批出现/消失也要算结构变化，否则新挂起的审批不会把那对按钮画出来
+        sig = tuple((r.get("id"), r.get("status"), r.get("title"), r.get("kind"),
+                     ((r.get("approval") or {}).get("id")),
+                     ((r.get("question") or {}).get("id")),
+                     tuple((r.get("question") or {}).get("options") or ()))
+                    for r in rows)
         structural = sig != self.sig
         if structural:
             gone = [r for r in self.rows
@@ -1026,21 +1420,21 @@ class Hud:
 
     def _toast_xy(self, rank=0):
         """提示条栈的**底行**落点（最贴近卡片的那一条）；再往上叠由 _layout_toasts 决定。"""
-        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
         try:
             x, y = self.root.winfo_rootx(), self.root.winfo_rooty()
             w, h = self.root.winfo_width(), self.root.winfo_height()
         except Exception:
             x, y, w, h = 0, 0, WIDTH, 100
+        ax, ay, aw, ah = work_area_at(x + w / 2.0, y + h / 2.0)
         tx = x
         if self.dock == "right":
             tx = x + w - TOAST_W
         step = (TOAST_H + TOAST_GAP) * rank
         ty = y - TOAST_H - 8 - step
-        if ty < 8:
+        if ty < ay + 8:
             ty = y + h + 8 + step
-        tx = max(8, min(tx, sw - TOAST_W - 8))
-        ty = max(8, min(ty, sh - TOAST_H - 8))
+        tx = max(ax + 8, min(tx, ax + aw - TOAST_W - 8))
+        ty = max(ay + 8, min(ty, ay + ah - TOAST_H - 8))
         return tx, ty
 
     def _layout_toasts(self, animate=True):
@@ -1295,6 +1689,11 @@ class Hud:
         before = set(c.find_all())
         self.items = {}
         self.wait_tick = None
+        # 每帧重排前清掉上一帧的审批/提问按钮落点；有审批行时 draw_row 会重新填
+        self.approval_slots = []
+        self.current_approval = None
+        self.question_slots = []
+        self.current_question = None
         rows = [] if self.collapsed else self.rows
         running = sum(1 for r in self.rows if r.get("status") == "running")
         done = len(self.rows) - running
@@ -1349,7 +1748,8 @@ class Hud:
 
         y += 14
         # 行太多（比如并行跑了一堆子代理）时按屏幕高度截断，别让窗长出屏幕
-        limit = self.root.winfo_screenheight() - (self.pos["y"] or 0) - 40
+        ay, ah = work_area_at(self.pos["x"] or 0, self.pos["y"] or 0)[1::2]
+        limit = ay + ah - (self.pos["y"] or 0) - 40
         hidden = 0
         self.rows_top = y
         before_rows = set(c.find_all())
@@ -1383,7 +1783,7 @@ class Hud:
             y = max(y, self.ghost.get("h_total", 0) - (8 + 24 + RAIL_H + 10))
         y += 8
         foot = c.create_text(pad, y + 2, anchor="nw", font=self.f_micro, fill=INK3,
-                             text=track("TASK HUD · V0.5.4"))
+                             text=track("TASK HUD · V1.0"))
         # 脚注跟着「顶上来的行」一起走，动画期间才不会和行错位
         c.addtag_withtag("foot", foot)
         y += 24
@@ -1427,6 +1827,57 @@ class Hud:
             except Exception:
                 pass
         self._sync_sub()
+
+        # 审批按钮：只有当前行挂着审批时才摆出来
+        slots = {s[0]: s for s in (self.approval_slots or [])}
+        for kind, w in (("ask-allow", getattr(self, "btn_allow", None)),
+                        ("ask-deny", getattr(self, "btn_deny", None))):
+            if w is None:
+                continue
+            s = slots.get(kind)
+            try:
+                if not s:
+                    w.place_forget()
+                    continue
+                _, _label, x0, bw, cy, _aid = s
+                bw_real, bh_real = w.want
+                w.place(x=int(x0), y=int(cy - bh_real / 2.0))
+                w.lift()
+            except Exception:
+                pass
+
+        # 提问的选项按钮：每帧按 slots 重建（标签是 DSH 给的，长度不可预知，
+        # 提前常驻一批反而会占着不用的控件）。多余的旧控件先收起来。
+        slots_q = list(self.question_slots or [])
+        pool = list(getattr(self, "opt_buttons", []))
+        used = []
+        for slot in slots_q:
+            label, x0, y0, bw, qid = slot[:5]
+            btn = None
+            # 复用条件里带上宽度：同一标签换行后按钮尺寸变了，得重建
+            for cand in pool:
+                if (getattr(cand, "option", None) == label
+                        and getattr(cand, "qid", None) == qid
+                        and getattr(cand, "want", (0, 0))[0] == bw):
+                    btn = cand
+                    pool.remove(cand)
+                    break
+            if btn is None:
+                btn = self._option_button(label, qid,
+                                          primary=(label == slots_q[0][0]), width=bw)
+            used.append(btn)
+            try:
+                btn.place(x=int(x0), y=int(y0))
+                btn.lift()
+            except Exception:
+                pass
+        # 本帧没用上的旧按钮收起来，留在池子里下次复用
+        for btn in pool:
+            try:
+                btn.place_forget()
+            except Exception:
+                pass
+        self.opt_buttons = used + pool
 
     def draw_row(self, row, y, pad, last):
         c = self.canvas
@@ -1474,6 +1925,33 @@ class Hud:
         meta = c.create_text(pad + 14, y2, anchor="nw", font=self.f_meta, fill=META,
                              text=self.ellipsize(meta_text, self.f_meta, limit))
 
+        # 审批挂起时，第二行右侧换成「拒绝 / 批准」两个开关；
+        # 因为按钮是子控件、必须绝对定位，这里先把它的落点记下来，
+        # 等 render() 末尾的 _patch_buttons() 统一 place。
+        # 一对按钮只服务一条行：多条同时挂起时，先来先得，其余行照常显示第二行。
+        ap = row.get("approval")
+        if ap and ap.get("id") and not self.approval_slots \
+                and str(ap.get("id")) not in self.decided:
+            btn_y = y2 + self.f_meta.metrics("linespace") / 2.0
+            ax1 = WIDTH - pad - 8
+            apx = []
+            for kind, label in (("ask-allow", "批准"), ("ask-deny", "拒绝")):
+                bw = self.f_btn.measure(label) + 16
+                apx.append((kind, label, ax1 - bw, bw, btn_y, str(ap.get("id"))))
+                ax1 -= bw + 6
+            # 第二行让开按钮，别被压在底下：从尾巴一段一段丢，
+            # 只丢整段（「· 上下文 9%」整条消失），不把最后一段截成半个词
+            ap_room = (ax1 + 6) - (pad + 14) - 4
+            if self.f_meta.measure(meta_text) > ap_room:
+                segs = [s for s in meta_text.split(" · ") if s]
+                while len(segs) > 1 and self.f_meta.measure(" · ".join(segs)) > ap_room:
+                    segs.pop()
+                c.itemconfigure(meta, text=self.ellipsize(" · ".join(segs) or meta_text,
+                                                          self.f_meta, max(20, ap_room)))
+            self.approval_slots = apx
+            self.current_approval = {"id": str(ap.get("id")),
+                                     "tool": ap.get("tool") or ""}
+
         # 扁平椭圆进度条：轨道 + 填充都是圆头粗线，填充条在 tick 里动画
         by = y2 + self.f_meta.metrics("linespace") + 8
         cy = by + BAR_H / 2.0
@@ -1483,6 +1961,15 @@ class Hud:
         fill = c.create_line(bx0, cy, bx0 + 2, cy, fill=LIME, width=BAR_H, capstyle="round")
 
         bottom = by + BAR_H
+
+        # 提问：单独占一块（问题原文 + 一排可点选项），比审批那对开关更需要地方。
+        # 一条会话同时只画一次，先来先得；点完写 answer/<id>.json。
+        q = row.get("question")
+        if q and q.get("id") and not self.question_slots  \
+                and str(q.get("id")) not in self.answered  \
+                and q.get("options"):
+            bottom = self.draw_question(row, q, bottom, pad)
+
         if not last:
             c.create_line(pad, bottom + 10, WIDTH - pad, bottom + 10, fill=RULE_SOFT, width=1)
 
@@ -1509,6 +1996,44 @@ class Hud:
         canvas.create_rectangle(x0, y0 + r, x1, y1 - r, fill=color, outline="")
         canvas.create_oval(x0, y0, x0 + 2 * r, y1, fill=color, outline="")
         canvas.create_oval(x1 - 2 * r, y0, x1, y1, fill=color, outline="")
+
+    def draw_question(self, row, q, top, pad):
+        """画一条待回答的提问：问题原文（可换行）+ **每行一个选项**，返回新的 bottom。
+
+        选项竖着排，一个占一行：横排时只要标签长一点就会挤成一团，
+        而且中文标签没法靠空格断行，读起来很费劲。太长的标签在按钮内部折行。
+        落点先记进 question_slots，由 render() 末尾的 _patch_buttons() 统一 place。
+        """
+        c = self.canvas
+        qid = str(q.get("id"))
+        y = top + 10
+        room = WIDTH - pad - 14 - 8
+        label = q.get("question") or "DSH 想问你一件事"
+        # 问句本身也可能很长，按像素宽折行，不能只截断
+        q_lines = wrap_text(label, self.f_meta, room)
+        c.create_text(pad + 14, y, anchor="nw", font=self.f_meta, fill=INK,
+                      text="\n".join(q_lines), justify="left")
+        y += self.f_meta.metrics("linespace") * len(q_lines) + 7
+
+        slots = []
+        options = [str(o) for o in (q.get("options") or []) if str(o)][:6]
+        # 按钮统一占满可用宽度，视觉上是一份整齐的选项列表
+        btn_w = WIDTH - pad - 14 - 8
+        for opt in options:
+            bw = btn_w
+            # 高度按折行后的行数算：这里先量一次，_patch_buttons 建出来的按钮会一样高
+            inner = max(40, bw - 11 * 2)
+            n_lines = len(wrap_text(opt, self.f_btn, inner))
+            bh = self.f_btn.metrics("linespace") * n_lines + 9
+            slots.append((opt, pad + 14, y, bw, qid, bh))
+            y += bh + 5
+        if q.get("askedCount", 1) > 1:
+            c.create_text(pad + 14, y + 2, anchor="nw", font=self.f_micro, fill=INK3,
+                          text=track("+%d MORE QUESTIONS" % (q["askedCount"] - 1)))
+            y += 2 + self.f_micro.metrics("linespace")
+        self.question_slots = slots
+        self.current_question = {"id": qid, "question": label}
+        return y + 8
 
     # ── 动画 ────────────────────────────────────────────────────────────────
 
@@ -1621,20 +2146,33 @@ def round_window(root, radius):
 
 
 def enable_dpi_awareness():
-    """在 Windows 上按真实像素画，而不是把整块窗当位图放大（否则字是糊的）。"""
+    """让进程按**每块显示器各自的 DPI** 直接渲染。
+
+    原来用的是 `SetProcessDpiAwareness(1)`（系统级）：进程只知道主屏的 DPI，
+    窗口一旦被拖到另一块屏，DWM 就把整块窗当位图按下 96/主屏DPI 的比例缩放
+    （404px 的卡片在 96dpi 副屏上变成 323px），字因此发虚。
+    换成 per-monitor v2 后，窗口在每块屏上都按真实像素画，字是清晰的。
+    """
     try:
         import ctypes
     except Exception:
-        return
+        return "none"
+    # PER_MONITOR_AWARE_V2 = -4；必须赶在 Tk 建窗之前设
     try:
-        ctypes.windll.shcore.SetProcessDpiAwareness(1)  # PROCESS_SYSTEM_DPI_AWARE
-        return
+        if ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)):
+            return "per-monitor-v2"
     except Exception:
         pass
     try:
-        ctypes.windll.user32.SetProcessDPIAware()
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)   # PER_MONITOR_DPI_AWARE
+        return "per-monitor"
     except Exception:
         pass
+    try:
+        ctypes.windll.user32.SetProcessDPIAware()        # 系统级，只能算兜底
+        return "system"
+    except Exception:
+        return "none"
 
 
 def boost_timer_resolution():
@@ -1650,6 +2188,8 @@ def boost_timer_resolution():
 def main():
     enable_dpi_awareness()
     boost_timer_resolution()
+    # 起来就先记一行：多个旧窗同时在跑时，日志时间戳能看出是哪一个在干活
+    log("window-start pid=%d dir=%s ver=1.0" % (os.getpid(), DIR))
     root = tk.Tk()
     root.title("dsh-task-hud")
 
